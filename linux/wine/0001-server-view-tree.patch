@@ -1,0 +1,206 @@
+From f6d7591301d86bafb896c41396f1c3b7cc5845f3 Mon Sep 17 00:00:00 2001
+From: VIctory Linux <noreply@localhost>
+Date: Sat, 28 Nov 2026 16:28:33 +0100
+Subject: [PATCH] server: Index each process's views in a tree by base address.
+
+map_view, map_image_view and map_builtin_view walked the whole view
+list to rule out overlaps, and unmap_view walked it to find the view.
+A process with tens of thousands of views (VIctory maps Xbox physical
+pages as one view each) kept wineserver on a full core in
+is_valid_view_addr and req_unmap_view. Views never overlap, so the
+last view starting before an address answers every lookup.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ server/file.h    |  1 +
+ server/mapping.c | 70 +++++++++++++++++++++++++++++++++++-------------
+ server/process.c |  2 +-
+ server/process.h |  2 ++
+ 4 files changed, 55 insertions(+), 20 deletions(-)
+
+diff --git a/server/file.h b/server/file.h
+index d516681..23bfd00 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -184,6 +184,7 @@ extern void init_memory(void);
+ extern int grow_file( int unix_fd, file_pos_t new_size );
+ extern void free_map_addr( client_ptr_t base, mem_size_t size );
+ extern struct memory_view *find_mapped_view( struct process *process, client_ptr_t base );
++extern void init_process_views( struct process *process );
+ extern struct memory_view *get_exe_view( struct process *process );
+ extern struct file *get_view_file( const struct memory_view *view, unsigned int access, unsigned int sharing );
+ extern const struct pe_image_info *get_view_image_info( const struct memory_view *view, client_ptr_t *base );
+diff --git a/server/mapping.c b/server/mapping.c
+index b9b1b63..1631d44 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -131,6 +131,7 @@ static struct list shared_map_list = LIST_INIT( shared_map_list );
+ struct memory_view
+ {
+     struct list     entry;           /* entry in per-process view list */
++    struct rb_entry tree_entry;      /* entry in per-process view tree, by base */
+     struct fd      *fd;              /* fd for mapped file */
+     struct ranges  *committed;       /* list of committed ranges in this mapping */
+     struct shared_map *shared;       /* temp file for shared PE mapping */
+@@ -429,14 +430,47 @@ static int create_temp_file( file_pos_t size )
+     return fd;
+ }
+ 
++static int compare_view_base( const void *key, const struct rb_entry *entry )
++{
++    client_ptr_t base = *(const client_ptr_t *)key;
++    const struct memory_view *view = RB_ENTRY_VALUE( entry, const struct memory_view, tree_entry );
++
++    if (base < view->base) return -1;
++    if (base > view->base) return 1;
++    return 0;
++}
++
++void init_process_views( struct process *process )
++{
++    list_init( &process->views );
++    rb_init( &process->view_tree, compare_view_base );
++}
++
++/* the view with the highest base address not above addr (views never overlap) */
++static struct memory_view *find_view_floor( struct process *process, client_ptr_t addr )
++{
++    struct rb_entry *entry = process->view_tree.root;
++    struct memory_view *found = NULL;
++
++    while (entry)
++    {
++        struct memory_view *view = RB_ENTRY_VALUE( entry, struct memory_view, tree_entry );
++        if (view->base <= addr)
++        {
++            found = view;
++            entry = entry->right;
++        }
++        else entry = entry->left;
++    }
++    return found;
++}
++
+ /* find a memory view from its base address */
+ struct memory_view *find_mapped_view( struct process *process, client_ptr_t base )
+ {
+-    struct memory_view *view;
+-
+-    LIST_FOR_EACH_ENTRY( view, &process->views, struct memory_view, entry )
+-        if (view->base == base) return view;
++    struct rb_entry *entry = rb_get( &process->view_tree, &base );
+ 
++    if (entry) return RB_ENTRY_VALUE( entry, struct memory_view, tree_entry );
+     set_error( STATUS_NOT_MAPPED_VIEW );
+     return NULL;
+ }
+@@ -444,11 +478,9 @@ struct memory_view *find_mapped_view( struct process *process, client_ptr_t base
+ /* find a memory view from any address inside it */
+ static struct memory_view *find_mapped_addr( struct process *process, client_ptr_t addr )
+ {
+-    struct memory_view *view;
+-
+-    LIST_FOR_EACH_ENTRY( view, &process->views, struct memory_view, entry )
+-        if (addr >= view->base && addr < view->base + view->size) return view;
++    struct memory_view *view = find_view_floor( process, addr );
+ 
++    if (view && addr < view->base + view->size) return view;
+     set_error( STATUS_NOT_MAPPED_VIEW );
+     return NULL;
+ }
+@@ -459,16 +491,13 @@ static int is_valid_view_addr( struct process *process, client_ptr_t addr, mem_s
+     struct memory_view *view;
+ 
+     if (!size) return 0;
+-    if (addr & host_page_mask) return 0;
++    if (addr & page_mask) return 0;
+     if (addr + size < addr) return 0;  /* overflow */
+ 
+-    /* check for overlapping view */
+-    LIST_FOR_EACH_ENTRY( view, &process->views, struct memory_view, entry )
+-    {
+-        if (view->base + view->size <= addr) continue;
+-        if (view->base >= addr + size) continue;
+-        return 0;
+-    }
++    /* check for overlapping view: views never overlap, so only the last one
++     * starting before the end of the range can reach into it */
++    view = find_view_floor( process, addr + size - 1 );
++    if (view && view->base + view->size > addr) return 0;
+     return 1;
+ }
+ 
+@@ -492,6 +521,8 @@ static int add_process_view( struct thread *thread, struct memory_view *view )
+     struct process *process = thread->process;
+     struct unicode_str name;
+ 
++    rb_put( &process->view_tree, &view->base, &view->tree_entry );
++
+     if (view->flags & SEC_IMAGE)
+     {
+         if (is_process_init_done( process ))
+@@ -514,8 +545,9 @@ static int add_process_view( struct thread *thread, struct memory_view *view )
+     return 0;
+ }
+ 
+-static void free_memory_view( struct memory_view *view )
++static void free_memory_view( struct process *process, struct memory_view *view )
+ {
++    rb_remove( &process->view_tree, &view->tree_entry );
+     if (view->fd) release_object( view->fd );
+     if (view->committed) release_object( view->committed );
+     if (view->shared) release_object( view->shared );
+@@ -529,7 +561,7 @@ void free_mapped_views( struct process *process )
+     struct list *ptr;
+ 
+     while ((ptr = list_head( &process->views )))
+-        free_memory_view( LIST_ENTRY( ptr, struct memory_view, entry ));
++        free_memory_view( process, LIST_ENTRY( ptr, struct memory_view, entry ));
+ }
+ 
+ /* find the shared PE mapping for a given mapping */
+@@ -1766,7 +1798,7 @@ DECL_HANDLER(unmap_view)
+ 
+     if (!view) return;
+     generate_dll_event( current, DbgUnloadDllStateChange, view );
+-    free_memory_view( view );
++    free_memory_view( current->process, view );
+ }
+ 
+ /* get information about a mapped image view */
+diff --git a/server/process.c b/server/process.c
+index 287718a..f757216 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -711,7 +711,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
+     list_init( &process->locks );
+     list_init( &process->asyncs );
+     list_init( &process->classes );
+-    list_init( &process->views );
++    init_process_views( process );
+ 
+     process->end_time = 0;
+ 
+diff --git a/server/process.h b/server/process.h
+index 5d157d6..01b82eb 100644
+--- a/server/process.h
++++ b/server/process.h
+@@ -22,6 +22,7 @@
+ #define __WINE_SERVER_PROCESS_H
+ 
+ #include "object.h"
++#include "wine/rbtree.h"
+ 
+ struct atom_table;
+ struct handle_table;
+@@ -78,6 +79,7 @@ struct process
+     obj_handle_t         desktop;         /* handle to desktop to use for new threads */
+     struct token        *token;           /* security token associated with this process */
+     struct list          views;           /* list of memory views */
++    struct rb_tree       view_tree;       /* the same views, by base address */
+     client_ptr_t         peb;             /* PEB address in client address space */
+     struct dir_cache    *dir_cache;       /* map of client-side directory cache */
+     unsigned int         trace_data;      /* opaque data used by the process tracing mechanism */
+-- 
+2.56.1
+
