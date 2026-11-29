@@ -393,6 +393,7 @@ static WAITS: [[std::sync::atomic::AtomicU64; 2]; 4] = [const { [const { std::sy
 #[cfg(feature = "diagnostics")]
 fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
     use std::sync::atomic::Ordering::Relaxed;
+    let _phase = lock_phase(what);
     let began = std::time::Instant::now();
     let got = f();
     WAITS[what][0].fetch_add(1, Relaxed);
@@ -401,8 +402,15 @@ fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
 }
 
 #[cfg(not(feature = "diagnostics"))]
-fn waited<T>(_: usize, f: impl FnOnce() -> T) -> T {
+fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
+    let _phase = lock_phase(what);
     f()
+}
+
+/// The phase of a wait for what [`waited`] says.
+fn lock_phase(what: usize) -> crate::phases::Guard {
+    use crate::phases::P;
+    crate::phases::enter([P::LockRanges, P::LockJournalR, P::LockJournalW, P::LockGuards][what])
 }
 
 /// [`WAITS`], taken, for the log: per frame.
@@ -471,6 +479,7 @@ thread_local! {
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
+    let _phase = crate::phases::enter(crate::phases::P::AskKernel);
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
@@ -537,6 +546,7 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    let _phase = crate::phases::enter(crate::phases::P::AskWatch);
     if ranges.len() < 2 || journal().kept {
         return;
     }
@@ -722,6 +732,7 @@ fn ask_early(every: std::time::Duration) {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
+    let _phase = crate::phases::enter(crate::phases::P::AskWatch);
     let mut j = journal_mut();
     if !j.kept && !j.ahead.is_empty() {
         // Under the journal lock: a proof that sees the new epoch falls back
@@ -762,9 +773,13 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
+    let _phase = crate::phases::enter(crate::phases::P::AskWatch);
     ask_once_end();
     // (The shadow scan's pass, ahead of the guards' looks.)
-    crate::viewscan::pass();
+    {
+        let _scan = crate::phases::enter(crate::phases::P::ViewScan);
+        crate::viewscan::pass();
+    }
     ask_ahead(ranges);
     ask_rest(ranges);
 }
@@ -818,6 +833,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
+    let _phase = crate::phases::enter(crate::phases::P::AskWatch);
     let mut j = journal_mut();
     if j.kept {
         state_changed();
@@ -917,6 +933,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// Like `writes`, but omit entries already covered by a caller's copy.
 /// The caller must keep that copy's coverage stable for the refresh.
 pub(crate) fn writes_after(start: usize, end: usize, guarded: bool, after: u64) -> Option<(u64, Vec<(usize, u64)>)> {
+    let _phase = crate::phases::enter(crate::phases::P::AskWatch);
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| {
         let mut pages = Vec::new();
@@ -2020,6 +2037,7 @@ fn split_line(frames: f64) -> String {
 /// [`protect_here`]'s protection of `[from, to)`, with no lock; whether it
 /// is ours now.
 fn protect_set(from: usize, to: usize) -> bool {
+    let _phase = crate::phases::enter(crate::phases::P::Guard);
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
@@ -2702,6 +2720,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     }
     // Ahead of the protection.
     PROTECTED.set(block);
+    let _phase = crate::phases::enter(crate::phases::P::Guard);
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -2731,6 +2750,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
 fn protect_here(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
+        let _phase = crate::phases::enter(crate::phases::P::Guard);
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -2849,6 +2869,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
 /// Gives write access back to `blocks`, guarded ones.
 fn unguard(g: &mut Guards, blocks: &[usize]) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    let _phase = crate::phases::enter(crate::phases::P::Guard);
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // All of them before the first can be written: a write through one is a

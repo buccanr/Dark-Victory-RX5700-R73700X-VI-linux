@@ -1771,7 +1771,9 @@ fn workers() -> &'static Workers {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
                 let workers = WORKERS.get().expect("made above");
+                crate::phases::register(crate::phases::C::Wide);
                 loop {
+                    let idle = crate::phases::idle(crate::phases::C::Wide);
                     let job = {
                         // A little while awake first: the next work comes
                         // within microseconds more often than not.
@@ -1786,6 +1788,7 @@ fn workers() -> &'static Workers {
                         }
                     };
                     let _working = crate::timeline::span("a job for another thread");
+                    drop(idle);
                     job();
                 }
             });
@@ -1838,6 +1841,7 @@ fn wide(mut jobs: Vec<Job>) {
         workers.there.fetch_sub(1, Ordering::AcqRel);
         job();
     }
+    let _join = crate::phases::enter(crate::phases::P::PoolJoin);
     spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
     while *n > 0 {
@@ -1916,6 +1920,7 @@ static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
 /// its lists go to the card: takes the snapshots [`Shadow::writing`] noted.
 /// Nothing to do without the switch.
 pub(crate) fn take_snapshots() {
+    let _phase = crate::phases::enter(crate::phases::P::Snapshot);
     let snaps = std::mem::take(&mut *SNAPS.lock().unwrap_or_else(|e| e.into_inner()));
     if snaps.is_empty() {
         return;
@@ -1929,6 +1934,7 @@ fn copy_ranges_wide(copies: Vec<(usize, usize, usize)>) {
     // The batch normally contains small copies. In that case one worker was
     // already doing all of them; use the existing descriptions directly.
     let total: usize = copies.iter().map(|&(_, _, len)| len).sum();
+    crate::phases::bytes(crate::phases::B::Snapshot, total);
     if total <= WIDE_JOB {
         for (src, dst, len) in copies {
             if len != 0 {
@@ -1993,6 +1999,8 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
 /// (offset, bytes) in order. On several threads ([`wide_each`]), in pieces of
 /// work of about [`WIDE_JOB`] bytes that hold whole pieces.
 fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
+    let _phase = crate::phases::enter(crate::phases::P::Compare);
+    crate::phases::bytes(crate::phases::B::Compare, scans.iter().map(|s| s.4.saturating_sub(s.3)).sum());
     let mut parts = Vec::new();
     let mut cuts = vec![0];
     let mut bytes = 0;
@@ -3505,6 +3513,10 @@ impl Shadow {
             *to -= start;
         }
         let taken: usize = parts.iter().map(|&(from, to)| to - from).sum();
+        let _phase = crate::phases::enter(crate::phases::P::Snapshot);
+        if !wide_back() {
+            crate::phases::bytes(crate::phases::B::Snapshot, taken);
+        }
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -3575,6 +3587,8 @@ impl Shadow {
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
         let _quiet = crate::fetchstat::quiet();
+        let _phase = crate::phases::enter(crate::phases::P::Land);
+        crate::phases::bytes(crate::phases::B::Land, len);
         if self.place.is_some() {
             return 0;
         }
@@ -3677,6 +3691,8 @@ impl Shadow {
     /// memory. Returns the bytes written to title memory.
     pub(crate) fn relay_merge(&self, at: usize, n: usize, now: &mut Vec<u8>, title: &mut Vec<u8>) -> usize {
         let _quiet = crate::fetchstat::quiet();
+        let _phase = crate::phases::enter(crate::phases::P::Land);
+        crate::phases::bytes(crate::phases::B::Land, n);
         let start = self.start as usize;
         if self.card.is_some() || n == 0 || at + n > self.len as usize {
             return 0;
@@ -4157,6 +4173,7 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        let _phase = crate::phases::enter(crate::phases::P::RefreshBook);
         // In place: the card reads title memory itself.
         if self.place.is_some() {
             return 0;
@@ -4197,6 +4214,7 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        let _phase = crate::phases::enter(crate::phases::P::Proof);
         if self.place.is_some() {
             return true;
         }
@@ -4474,6 +4492,8 @@ impl Shadow {
     /// 4 KiB that title memory and the CPU's side have alike are left as they
     /// are, and nothing of them is sent ([`land_echo`]).
     fn take_landed(&self, from: usize, to: usize) -> usize {
+        let _phase = crate::phases::enter(crate::phases::P::UpCompare);
+        crate::phases::bytes(crate::phases::B::UpCompare, to - from);
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -4546,6 +4566,8 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
+        let _phase = crate::phases::enter(crate::phases::P::UpCompare);
+        crate::phases::bytes(crate::phases::B::UpCompare, to - from);
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
@@ -4596,6 +4618,8 @@ impl Shadow {
             });
         } else {
             let len = to - from;
+            let _phase = crate::phases::enter(crate::phases::P::RefreshCopy);
+            crate::phases::bytes(crate::phases::B::Refresh, len);
             if !self.unwatched() || !crate::host::copy_mapped_stable(at, from as *const u8, len) {
                 crate::host::copy_mapped(at, from as *const u8, len, false);
             }
@@ -4822,6 +4846,8 @@ impl Shadow {
     /// Returns the bytes written to title memory.
     pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
         let _quiet = crate::fetchstat::quiet();
+        let _phase = crate::phases::enter(crate::phases::P::Land);
+        crate::phases::bytes(crate::phases::B::Land, gpu.len());
         let start = self.start as usize;
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
@@ -4891,6 +4917,8 @@ impl Shadow {
     /// memory.
     pub(crate) fn card_merge_relay(&self, at: usize, gpu: &[u8], fetched_after: u64, title: &mut Vec<u8>) -> usize {
         let _quiet = crate::fetchstat::quiet();
+        let _phase = crate::phases::enter(crate::phases::P::Land);
+        crate::phases::bytes(crate::phases::B::Land, gpu.len());
         let start = self.start as usize;
         let Some(card) = &self.card else {
             return 0;
@@ -5071,6 +5099,7 @@ impl Shadow {
     /// as [`Shadow::land_card`]. The copy is read once and never written.
     /// Returns the bytes put into title memory.
     pub(crate) fn land_back(&self, at: usize, n: usize, notes: &mut crate::land::Notes) -> u64 {
+        let _phase = crate::phases::enter(crate::phases::P::Land);
         if self.card.is_some() || n == 0 || at + n > self.len as usize {
             return 0;
         }

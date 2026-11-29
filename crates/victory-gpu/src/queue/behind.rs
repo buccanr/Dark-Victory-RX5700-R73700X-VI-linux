@@ -223,6 +223,7 @@ impl<W: Work> Lane<W> {
     fn serve(&self) -> ! {
         loop {
             let (asked, limit) = {
+                let _idle = crate::phases::enter(crate::phases::P::LaneIdle);
                 let mut state = self.lock();
                 while state.asked == state.served {
                     if state.items.is_empty() {
@@ -240,7 +241,10 @@ impl<W: Work> Lane<W> {
                 }
                 (state.asked, state.next)
             };
-            self.look(limit);
+            {
+                let _phase = crate::phases::enter(crate::phases::P::Other);
+                self.look(limit);
+            }
             let mut state = self.lock();
             state.served = state.served.max(asked);
             drop(state);
@@ -684,6 +688,7 @@ fn started() -> bool {
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
             crate::cores::keep_on_fast_cores("victory-submit");
             OURS.set(true);
+            crate::phases::claim("victory-submit");
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
             if ended.is_err() {
                 // Nothing would ever be sent again, and the title's thread

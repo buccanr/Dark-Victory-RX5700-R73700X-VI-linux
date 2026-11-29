@@ -102,6 +102,7 @@ pub mod titlewrite;
 pub mod port_descriptors;
 #[cfg(windows)]
 mod upload;
+mod phases;
 #[cfg(windows)]
 mod viewscan;
 mod watch;
