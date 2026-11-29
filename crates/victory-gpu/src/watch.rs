@@ -763,6 +763,8 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     ask_once_end();
+    // (The shadow scan's pass, ahead of the guards' looks.)
+    crate::viewscan::pass();
     ask_ahead(ranges);
     ask_rest(ranges);
 }
@@ -960,9 +962,8 @@ pub(crate) fn writes_after(start: usize, end: usize, guarded: bool, after: u64) 
             }
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
-            let scanned = crate::viewscan::before(first, last);
             let guarded_blocks = guard(first * PAGE, last * PAGE);
-            crate::viewscan::after(scanned, guarded_blocks.as_deref());
+            crate::viewscan::compare(first, last, guarded_blocks.as_deref());
             let written = guarded_blocks.map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
             #[cfg(feature = "diagnostics")]
             {
@@ -2361,6 +2362,9 @@ pub(crate) fn landing(at: usize, len: usize) {
 /// the block's last write before (0: none is known).
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
     let mut before = Vec::with_capacity(spans.len());
+    for &(at, len) in spans {
+        crate::viewscan::ours(at, len);
+    }
     let noted;
     // The same pages at other addresses: copies of the memory there have not
     // what was put in either.
@@ -3604,7 +3608,7 @@ pub(crate) fn install() {
             if opened != 0 {
                 g.opened(block);
                 drop(g);
-                crate::viewscan::faulted(block);
+                crate::viewscan::faulted(block, r.ExceptionAddress as usize);
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);

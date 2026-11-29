@@ -30,6 +30,8 @@ static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 struct rng { uint64_t a, b; };
 static struct rng *reg; static size_t nreg, capreg;
 static uint64_t lost_total;
+// Registration cost split (under mu): UFFDIO_REGISTER, UFFDIO_WRITEPROTECT, calls of each.
+static uint64_t t_reg_ns, t_wp_ns, n_reg_io, n_wp_io;
 
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
 
@@ -78,10 +80,15 @@ static int do_init(uint64_t *feat) {
 }
 static int reg1(uint64_t a, uint64_t len) {
   struct uffdio_register r = {.range = {a, len}, .mode = UFFDIO_REGISTER_MODE_WP};
-  if (ioctl(uffd, UFFDIO_REGISTER, &r)) return -errno;
+  uint64_t t0 = now_ns();
+  int rc = ioctl(uffd, UFFDIO_REGISTER, &r), e = errno;
+  uint64_t t1 = now_ns();
+  t_reg_ns += t1 - t0; n_reg_io++;
+  if (rc) return -e;
   struct uffdio_writeprotect w = {.range = {a, len}, .mode = UFFDIO_WRITEPROTECT_MODE_WP};
-  if (ioctl(uffd, UFFDIO_WRITEPROTECT, &w)) return -errno;
-  return 0;
+  rc = ioctl(uffd, UFFDIO_WRITEPROTECT, &w); e = errno;
+  t_wp_ns += now_ns() - t1; n_wp_io++;
+  return rc ? -e : 0;
 }
 // Registers [a, a+len); by 64 KiB pieces if the whole range fails (holes).
 static int do_register(uint64_t a, uint64_t len, uint64_t *bad) {
@@ -194,6 +201,103 @@ static NTSTATUS f_scan(void *p) {
   return e ? STATUS_FAIL : STATUS_SUCCESS;
 }
 
+
+// register_many: ranges sorted and merged where they touch (one ioctl pair per
+// merged run; a run that fails falls back to its pieces), under one lock.
+struct many_reg_args { uint64_t ranges, n, total_bytes, ns, bad, merged, ns_register, ns_wp; int32_t err, pad; };
+static int cmp_rng(const void *x, const void *y) { const uint64_t *a = x, *b = y; return a[0] < b[0] ? -1 : a[0] > b[0]; }
+static NTSTATUS f_register_many(void *p) {
+  struct many_reg_args *x = p;
+  uint64_t t = now_ns();
+  uint64_t (*in)[2] = (void *)(uintptr_t)x->ranges;
+  size_t n = x->n;
+  x->bad = 0; x->merged = 0; x->err = 0;
+  uint64_t (*tmp)[2] = n ? malloc(n * sizeof *tmp) : 0;
+  if (n && !tmp) { x->err = -ENOMEM; return STATUS_FAIL; }
+  memcpy(tmp, in, n * sizeof *tmp);
+  qsort(tmp, n, sizeof *tmp, cmp_rng);
+  pthread_mutex_lock(&mu);
+  uint64_t r0 = t_reg_ns, w0 = t_wp_ns;
+  for (size_t i = 0; i < n;) {
+    uint64_t a = tmp[i][0], b = tmp[i][0] + tmp[i][1];
+    size_t k = i + 1;
+    while (k < n && tmp[k][0] <= b) { if (tmp[k][0] + tmp[k][1] > b) b = tmp[k][0] + tmp[k][1]; k++; }
+    x->merged++;
+    if (uffd < 0) { x->err = -EBADF; x->bad += b - a; }
+    else {
+      int e = reg1(a, b - a);
+      if (!e) reg_add(a, b);
+      else for (size_t j = i; j < k; j++) { int e2 = do_register(tmp[j][0], tmp[j][1], &x->bad); if (e2) x->err = e2; }
+    }
+    i = k;
+  }
+  x->ns_register = t_reg_ns - r0; x->ns_wp = t_wp_ns - w0;
+  x->total_bytes = reg_bytes();
+  pthread_mutex_unlock(&mu);
+  free(tmp);
+  x->ns = now_ns() - t;
+  return x->err ? STATUS_FAIL : STATUS_SUCCESS;
+}
+
+// scan_many: walks the given ranges (which must be registered; the caller
+// merges touching ones), no lock, callable from several threads. A range
+// that fails (something in it not registered any more) is redone by 64 KiB
+// pieces and the failing pieces are dropped (lost). Stops when out is full:
+// resume is where to continue (0 when done).
+struct many_scan_args { uint64_t ranges, n, out, cap, reset, regions, resume, scanned, ns, lost, calls, suspect; int32_t err, pad; };
+static NTSTATUS f_scan_many(void *p) {
+  struct many_scan_args *x = p;
+  uint64_t t = now_ns();
+  uint64_t (*in)[2] = (void *)(uintptr_t)x->ranges;
+  struct page_region *out = (struct page_region *)(uintptr_t)x->out;
+  uint64_t n = 0;
+  x->regions = x->scanned = x->lost = x->calls = x->resume = x->suspect = 0; x->err = 0;
+  if (uffd < 0) { x->err = -EBADF; return STATUS_FAIL; }
+  for (uint64_t i = 0; i < x->n; i++) {
+    uint64_t a = in[i][0], b = in[i][1];
+    while (a < b) {
+      if (n >= x->cap) { x->resume = a; goto done; }
+      uint64_t walk = b;
+      x->calls++;
+      long r = pscan(a, b, out + n, x->cap - n, x->reset, &walk);
+      if (r < 0) {
+        // The kernel drops what it found before the failing mapping (and has
+        // reset those pages' bits): the whole range is suspect.
+        x->suspect += b - a;
+        for (uint64_t q = a; q < b; q += BLK) {
+          uint64_t e = q + BLK < b ? q + BLK : b, w = e;
+          if (n >= x->cap) { x->resume = q; goto done; }
+          x->calls++;
+          long k = pscan(q, e, out + n, x->cap - n, x->reset, &w);
+          if (k < 0) { x->lost += e - q; pthread_mutex_lock(&mu); reg_cut(q, e); pthread_mutex_unlock(&mu); }
+          else { n += k; x->scanned += w - q; if (w < e) { x->resume = w; goto done; } }
+        }
+        break;
+      }
+      n += r; x->scanned += walk - a;
+      if (walk < b) { x->resume = walk; goto done; }
+      a = b;
+    }
+  }
+done:
+  x->regions = n;
+  __atomic_add_fetch(&lost_total, x->lost, __ATOMIC_RELAXED);
+  x->ns = now_ns() - t;
+  return STATUS_SUCCESS;
+}
+
+// stats: the C-side registry and the registration cost split.
+struct stats_args { uint64_t ranges, bytes, ns_register, ns_wp, n_register, n_wp, lost; };
+static NTSTATUS f_stats(void *p) {
+  struct stats_args *x = p;
+  pthread_mutex_lock(&mu);
+  x->ranges = nreg; x->bytes = reg_bytes();
+  x->ns_register = t_reg_ns; x->ns_wp = t_wp_ns; x->n_register = n_reg_io; x->n_wp = n_wp_io;
+  pthread_mutex_unlock(&mu);
+  x->lost = lost_total;
+  return STATUS_SUCCESS;
+}
+
 // Self test, all on the unix side: a memfd mapped twice; per-mapping bits,
 // reset, a protection cycle (the guards' VirtualProtect), a kernel write.
 #define CHECK(bit, cond) do { if (cond) x->passed |= 1ull << (bit); else x->failed |= 1ull << (bit); } while (0)
@@ -243,6 +347,41 @@ static NTSTATUS f_self_test(void *p) {
   uint64_t got = 0; int loops = 0;
   do { do_scan(&s); got += s.regions; s.base = s.resume; s.len = (uintptr_t)A + len - s.resume; loops++; } while (s.resume < (uintptr_t)A + len && loops < 20);
   CHECK(9, got == 8 && loops >= 3);
+
+  // register_many merges touching ranges; scan_many across an unregistered gap.
+  {
+    const size_t L = 4 * BLK;
+    int fd2 = memfd_create("victory_uffd_test2", 0);
+    char *C = MAP_FAILED;
+    if (fd2 >= 0 && !ftruncate(fd2, L)) C = mmap(0, L, PROT_READ | PROT_WRITE, MAP_SHARED, fd2, 0);
+    if (C != MAP_FAILED) {
+      uint64_t in[3][2] = {{(uintptr_t)C + BLK, BLK}, {(uintptr_t)C, BLK}, {(uintptr_t)C + 3 * BLK, BLK}};
+      struct many_reg_args ra = {.ranges = (uintptr_t)in, .n = 3};
+      pthread_mutex_unlock(&mu); // (the calls take it themselves)
+      NTSTATUS st = f_register_many(&ra);
+      CHECK(10, st == 0 && ra.merged == 2 && ra.total_bytes >= 3 * BLK);
+      C[BLK + PG] = 1; C[2 * BLK + PG] = 1; C[3 * BLK + 5 * PG] = 1;
+      uint64_t sr[1][2] = {{(uintptr_t)C, (uintptr_t)C + L}};
+      struct page_region rr[8];
+      struct many_scan_args sa = {.ranges = (uintptr_t)sr, .n = 1, .out = (uintptr_t)rr, .cap = 8, .reset = 1};
+      st = f_scan_many(&sa);
+      CHECK(11, st == 0 && sa.lost == BLK && sa.suspect == L && sa.regions >= 1 && rr[sa.regions - 1].start == (uintptr_t)C + 3 * BLK + 5 * PG); // (block 1's write is lost with the failed walk)
+      sa.reset = 1; sa.regions = 0;
+      st = f_scan_many(&sa);
+      CHECK(12, st == 0 && sa.regions == 0); // reset worked; the gap is out of the registry now
+      uint64_t two[2][2] = {{(uintptr_t)C, (uintptr_t)C + 2 * BLK}, {(uintptr_t)C + 3 * BLK, (uintptr_t)C + L}};
+      C[PG] = 1; C[3 * BLK + 9 * PG] = 1;
+      struct many_scan_args sb = {.ranges = (uintptr_t)two, .n = 2, .out = (uintptr_t)rr, .cap = 1, .reset = 1};
+      uint64_t got2 = 0; int lp = 0;
+      do { st = f_scan_many(&sb); got2 += sb.regions; if (sb.resume) { two[0][0] = sb.resume; two[0][1] = (uintptr_t)C + L; sb.n = 1; } lp++; } while (sb.resume && lp < 10);
+      CHECK(13, got2 == 2);
+      pthread_mutex_lock(&mu);
+      uint64_t a = (uintptr_t)C, l2 = L;
+      do_unregister(a, l2);
+      munmap(C, L);
+    }
+    if (fd2 >= 0) close(fd2);
+  }
 out:
   if (A != MAP_FAILED) { do_unregister((uintptr_t)A, len); munmap(A, len); }
   if (B != MAP_FAILED) { do_unregister((uintptr_t)B, len); munmap(B, len); }
@@ -251,6 +390,6 @@ out:
   return x->failed || x->err ? STATUS_FAIL : STATUS_SUCCESS;
 }
 
-// Index = call code: 0 init, 1 register, 2 unregister, 3 scan, 4 self_test.
+// Index = call code: 0 init, 1 register, 2 unregister, 3 scan, 4 self_test, 5 register_many, 6 scan_many, 7 stats.
 typedef NTSTATUS (*unixlib_entry_t)(void *args);
-const unixlib_entry_t __wine_unix_call_funcs[] = { f_init, f_register, f_unregister, f_scan, f_self_test };
+const unixlib_entry_t __wine_unix_call_funcs[] = { f_init, f_register, f_unregister, f_scan, f_self_test, f_register_many, f_scan_many, f_stats };
