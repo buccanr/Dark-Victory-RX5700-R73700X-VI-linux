@@ -1,17 +1,99 @@
-# Dark VIctory
+# Dark VIctory for Linux: RX 5700 + Ryzen 7 3700X
 
-**A Dark fork of VIctory for Radeon RX 6600 and Intel Core i7-14700KF.**
+**A Linux/Proton fork of [Dark VIctory](https://github.com/darksidexc/Dark-Victory-RX6600-I714700KF-VI)
+for an AMD Radeon RX 5700 (RDNA1, 8 GB) and a Ryzen 7 3700X.**
 
-Dark VIctory is a compatibility layer that runs an Xbox Series title on Windows
-from files the user supplies. This fork focuses on making the translation layer
-faster and more memory-efficient on mid-range AMD hardware, while keeping the
-upstream architecture and credits intact.
+VIctory is a compatibility layer that runs an Xbox Series title from files the
+user supplies. Dark VIctory tunes it for mid-range AMD cards on Windows. This
+fork runs it on Linux through Proton and targets a card the upstream work does
+not cover: RDNA1 has **no mesh shaders** and no hardware ray tracing.
 
 **This repository contains no game files, code, or assets.** You need your own
 copy of the game. This project is not affiliated with or endorsed by the game's
 developer or publisher.
 
-## Does it run?
+## Goal
+
+Render the whole scene on the RX 5700 within its **8 GB of VRAM**, with up to
+**24 GB of system RAM** in use.
+
+The title draws much of its world geometry (the ground first of all) with mesh
+shaders. RDNA1 has none, so those draws and their indirect dispatches are dropped
+today and the ground is missing. Restoring them means running each mesh program
+as a compute pass that writes its triangles to a buffer and drawing them with an
+ordinary vertex shader, in a fixed amount of VRAM.
+
+## Status (November 2026)
+
+| | |
+|---|---|
+| Boot, menus, intro | Runs under Proton Experimental |
+| Frame rate | 1.5–2.3 FPS in the intro (Series X profile, 1080p) |
+| Mesh-shader geometry | **Missing**: those pipelines are refused on RDNA1 |
+| Ray tracing, FSR 4, frame generation | Off (not supported on RDNA1) |
+
+Mesh-shader emulation work:
+
+- A first attempt in this fork (compute pass + vertex pull, scratch buffers per
+  command list) was dropped: VRAM grew to about 17 GB against the 8 GB budget.
+- Now under evaluation: the portable mesh expansion of
+  [ITzNomadic/VIctory](https://github.com/ITzNomadic/VIctory) (from
+  [DanShag/deVIant](https://github.com/DanShag/deVIant)). It uses one fixed
+  128 MiB expansion buffer shared by all command lists, places indirect work in
+  it on the GPU and draws many mesh draws behind one barrier pair. Under Proton
+  its pipeline workers currently die from runaway recursion; that is being
+  traced before any of it is ported here.
+
+## Reference machine
+
+| Component | Tested configuration |
+|---|---|
+| OS | Fedora Linux 44, kernel 7.3 |
+| Runtime | Proton Experimental with the patched wineserver below |
+| CPU | AMD Ryzen 7 3700X, 16 logical processors |
+| GPU | AMD Radeon RX 5700, 8 GB, RDNA1 (RADV) |
+| RAM | 32 GB (up to 24 GB for the game) |
+| Output | 1920×1080 |
+| Console profile | Xbox Series X (Series S gives a black picture: the title loads its own Xbox upscaler) |
+
+## Linux changes
+
+- **wineserver view tree** (`linux/wine/`): Wine's per-process view list is walked
+  on every map and unmap, and VIctory keeps tens of thousands of views. The patch
+  indexes them in a red-black tree. wineserver fell from 25% to 0.7% of samples,
+  CPU preparation from 550–790 to 60–100 ms a frame, and the frame rate rose from
+  1.1–1.5 to 1.5–2.3 FPS. `linux/wine/build-wineserver.sh` builds it from the Valve
+  Wine tag of the installed Proton Experimental into a copy named
+  "Proton - Experimental (victory)".
+- **`VICTORY_INPLACE=0`**, not Dark VIctory's 2: on Linux each host-memory import
+  is a userptr buffer the amdgpu driver re-checks at every submission (66% of CPU
+  in `amdgpu_hmm_range_get_pages`). 0 took the intro from 0.3–0.7 to 1.1–1.5 FPS.
+- **Series X profile and 1080p display mode**, without FidelityFX.
+
+## Build and run on Linux
+
+`victory.exe` is cross-built for Windows with
+[cargo-xwin](https://github.com/rust-cross/cargo-xwin):
+
+```sh
+cargo xwin build --locked --release -p victory --features diagnostics --bins --target x86_64-pc-windows-msvc
+linux/wine/build-wineserver.sh   # once per Proton Experimental update
+```
+
+Run it with Proton from a batch file (Proton gives console programs no terminal),
+with `VICTORY_CACHE_DIR` and `VICTORY_DATA_DIR` set, Microsoft's
+`d3dcompiler_47.dll` next to `victory.exe` (`WINEDLLOVERRIDES=d3dcompiler_47=n,b`;
+Wine's own cannot compile the runtime's helper shaders), `VICTORY_INPLACE=0` and:
+
+```bat
+victory.exe run "Z:\path\to\game_scarlett_master.exe" --execute --console series-x
+```
+
+## Upstream Dark VIctory (Windows, RX 6600)
+
+The sections below are Dark VIctory's own notes for its Windows reference machine.
+
+### Does it run?
 
 Yes, through the prologue and into the playable map. The default Series S profile
 was stable at **20–30 FPS with FidelityFX frame generation** in tested open-world
@@ -21,7 +103,7 @@ stretches on the RX 6600 reference machine below. Those stretches rendered about
 All performance numbers here are self-reported measurements from one machine.
 They are not guarantees for other scenes, drivers, or systems.
 
-## Verified reference machine
+### Verified reference machine
 
 | Component | Tested configuration |
 |---|---|
@@ -33,7 +115,7 @@ They are not guarantees for other scenes, drivers, or systems.
 | Console profile | Xbox Series S |
 | Ray tracing | Off by default |
 
-## Current milestone
+### Current milestone
 
 The November 28, 2026 open-world playtest used the Series S profile at
 1920×1080 borderless, Ultra Low graphics, FSR 4 Quality, frame generation and
@@ -67,7 +149,7 @@ The next validation target is:
 - Better Windows commit headroom than milestone-15.
 - Recorded RAM and VRAM peaks during loading.
 
-## What Dark VIctory changes
+### What Dark VIctory changes
 
 The Dark fork keeps the upstream VIctory foundation and adds focused work on:
 
@@ -83,7 +165,7 @@ The Dark fork keeps the upstream VIctory foundation and adds focused work on:
 See [docs/findings.md](docs/findings.md) and the source comments for the detailed
 implementation and the meaning of each `VICTORY_...` switch.
 
-## Requirements
+### Requirements
 
 - Windows 10/11 x64.
 - CPU with AVX2.
@@ -94,7 +176,7 @@ implementation and the meaning of each `VICTORY_...` switch.
 - 24 GB RAM was used for the RX 6600 baseline; **32 GB is recommended** for
   additional headroom during streaming and loading.
 
-## Build and run
+### Build and run
 
 ```powershell
 git clone https://github.com/darksidexc/Dark-Victory-RX6600-I714700KF-VI.git
@@ -136,7 +218,7 @@ Before the first run, shader and pipeline preparation can be done ahead of time:
 Upstream command reference:
 [docs/README-fxceless.md](docs/README-fxceless.md).
 
-## Known limitations
+### Known limitations
 
 - The translation layer remains memory-heavy; 24 GB is enough for the measured
   baseline but leaves limited commit headroom during loading.
@@ -171,6 +253,7 @@ and authorship remain acknowledged.
 - **[XCL](https://github.com/ivall/xcl)** was studied for platform behavior; no XCL
   code is included here.
 - Dark fork maintenance and RX 6600/i7-14700KF tuning: **darksidexc**.
+- Linux/Proton and RX 5700 work in this fork: **buccanr**.
 
 ## License
 
