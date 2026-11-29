@@ -25,6 +25,13 @@
 //! write opened the guard and the scan has nothing). Only askings that reach
 //! the guards are compared.
 //!
+//! The scan resets written bits, so it never uses `PM_SCAN_CHECK_WPASYNC`
+//! (the first VMA not registered would fail the call after the earlier
+//! VMAs' bits were reset and their results dropped: writes lost); the kernel
+//! skips such VMAs instead. The parts of the ranges that are not WP-allowed
+//! (a mapping replaced without our being told) are listed by a probe, and
+//! `repair` registers the views among them again.
+//!
 //! Call through `__wine_unix_call_dispatcher` (ntdll export, a variable
 //! holding the function), the library loaded by name through
 //! `NtQueryVirtualMemory(MemoryWineLoadUnixLibByName = 1002)`.
@@ -46,8 +53,13 @@ const CALL_SCAN_MANY: u32 = 6;
 const CALL_STATS: u32 = 7;
 /// Regions one call returns at most.
 const CAP: usize = 16384;
-/// The checks `self_test` passes when all is well (bits 0-13).
-const SELF_TEST_ALL: u64 = 0x3fff;
+/// The checks `self_test` passes when all is well (bits 0-15).
+const SELF_TEST_ALL: u64 = 0xffff;
+/// Invalid (not WP-allowed) ranges one scan call returns at most.
+const GAPS_CAP: usize = 2048;
+/// Passes of invalid ranges and re-registrations kept, for the examples.
+const HISTORY: usize = 8;
+const REREG_KEPT: usize = 4096;
 /// Views queued before they are registered together.
 const REG_BATCH: usize = 64;
 /// A scan piece is at most this long (the threads share the work by pieces).
@@ -61,6 +73,7 @@ const UNRESOLVED: usize = 8192;
 /// Examples logged per run, per kind.
 const EXAMPLES: u64 = 20;
 const EXAMPLES_OTHER: u64 = 5;
+const EXAMPLES_GAPS: u64 = 10;
 
 #[repr(C)]
 #[derive(Default)]
@@ -111,13 +124,18 @@ struct ManyScanArgs {
     out: u64,
     cap: u64,
     reset: u64,
+    probe: u64,
     regions: u64,
     resume: u64,
     scanned: u64,
     ns: u64,
     lost: u64,
     calls: u64,
-    suspect: u64,
+    invalid: u64,
+    gaps: u64,
+    gaps_cap: u64,
+    gaps_n: u64,
+    ns_probe: u64,
     err: i32,
     pad: i32,
 }
@@ -260,7 +278,11 @@ struct State {
     /// Views mapped and not registered yet.
     queued: Vec<(usize, usize)>,
     /// Mappings, registrations and remaps, oldest first.
-    events: VecDeque<(Instant, usize, usize)>,
+    events: VecDeque<(Instant, usize, usize, &'static str)>,
+    /// Invalid ranges (not WP-allowed though registered) the last passes found, by pass.
+    gap_hist: VecDeque<(u64, Vec<(usize, usize)>)>,
+    /// Re-registrations and drops: range, pass, re-registered (else dropped).
+    rereg: VecDeque<(usize, usize, u64, bool)>,
     /// Blocks the scan found written (at some view) and no asking has consumed, with the pass.
     pending: BTreeMap<usize, u64>,
     /// Blocks the guards told that the scan may tell again, with the pass count then.
@@ -316,16 +338,19 @@ impl State {
         })
     }
 
-    fn event(&mut self, a: usize, b: usize) {
+    fn event(&mut self, a: usize, b: usize, kind: &'static str) {
         if self.events.len() >= EVENTS {
             self.events.pop_front();
         }
-        self.events.push_back((Instant::now(), a, b));
+        self.events.push_back((Instant::now(), a, b, kind));
     }
 
-    /// Time before `at` of the newest event touching one of `views` (blocks at those addresses); with `window`, none older.
-    fn since_event(&self, at: Instant, views: &[usize], window: Option<Duration>) -> Option<Duration> {
-        for &(t, a, b) in self.events.iter().rev() {
+    /// Time before `at` and kind of the newest event touching one of `views` (blocks at those addresses); with `window`, none older. Repairs are not events of the title.
+    fn since_event(&self, at: Instant, views: &[usize], window: Option<Duration>) -> Option<(Duration, &'static str)> {
+        for &(t, a, b, kind) in self.events.iter().rev() {
+            if kind == "rereg" || kind == "dropped" {
+                continue;
+            }
             let Some(age) = at.checked_duration_since(t) else {
                 continue;
             };
@@ -333,7 +358,7 @@ impl State {
                 return None;
             }
             if views.iter().any(|&v| v < b && v + BLOCK > a) {
-                return Some(age);
+                return Some((age, kind));
             }
         }
         None
@@ -370,15 +395,19 @@ const PASSES: usize = 14;
 const CALLS: usize = 15;
 const REGIONS: usize = 16;
 const SCANNED: usize = 17;
-const SUSPECT: usize = 18;
+const INVALID: usize = 18;
 const THREADS: usize = 19;
 const DROPPED: usize = 20;
-const N: usize = 21;
+const PROBE_NS: usize = 21;
+const REREG: usize = 22;
+const DROP_BYTES: usize = 23;
+const GAPS: usize = 24;
+const N: usize = 25;
 static COUNT: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 /// The same since the start.
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 /// Examples logged: guards-only missed, guards-only otherwise, scan-only unexplained.
-static LOGGED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static LOGGED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn count(i: usize, n: u64) {
     COUNT[i].fetch_add(n, Relaxed);
@@ -413,7 +442,7 @@ fn flush_locked(lib: &Lib) {
         for &(at, len) in &queued {
             s.cut(at, at + len);
             s.registered.insert(at, at + len);
-            s.event(at, at + len);
+            s.event(at, at + len, "reg");
         }
     });
 }
@@ -432,7 +461,7 @@ pub(crate) fn register(at: usize, len: usize) {
         return;
     }
     let full = state(|s| {
-        s.event(at, at + len);
+        s.event(at, at + len, "map");
         s.queued.push((at, len));
         s.queued.len() >= REG_BATCH
     });
@@ -462,8 +491,16 @@ pub(crate) fn unregister(at: usize, len: usize) {
     REGISTERED.store(a.total_bytes, Relaxed);
     state(|s| {
         s.cut(at, end);
-        s.event(at, end);
+        s.event(at, end, "unreg");
     });
+}
+
+/// The title frees (or decommits) `[at, at + len)` (0: the allocation at `at`):
+/// no unregistration is told of that, `repair` finds what it did.
+pub(crate) fn freed(at: usize, len: usize) {
+    if on() {
+        state(|s| s.event(at, at.saturating_add(len.max(BLOCK)), "free"));
+    }
 }
 
 /// We write title memory `[at, at + len)`: what the scan finds there is ours.
@@ -530,13 +567,17 @@ struct Walk {
     regions: u64,
     scanned: u64,
     lost: u64,
-    suspect: u64,
+    invalid: u64,
+    probe_ns: u64,
+    gaps: Vec<(usize, usize)>,
 }
 
 /// Walks `pieces` (registered ranges, touching ones joined), the kernel's written bits reset.
 fn walk(lib: &Lib, pieces: &[(usize, usize)]) -> Walk {
     let mut w = Walk::default();
     let mut out = vec![Region::default(); CAP];
+    let mut gaps = vec![Region::default(); GAPS_CAP];
+    let mut probe = 1;
     let mut input: Vec<[u64; 2]> = pieces.iter().map(|&(a, b)| [a as u64, b as u64]).collect();
     let mut from = 0;
     while from < input.len() {
@@ -546,6 +587,9 @@ fn walk(lib: &Lib, pieces: &[(usize, usize)]) -> Walk {
             out: out.as_mut_ptr() as u64,
             cap: CAP as u64,
             reset: 1,
+            probe,
+            gaps: gaps.as_mut_ptr() as u64,
+            gaps_cap: GAPS_CAP as u64,
             ..Default::default()
         };
         lib.call(CALL_SCAN_MANY, &mut a);
@@ -554,7 +598,10 @@ fn walk(lib: &Lib, pieces: &[(usize, usize)]) -> Walk {
         w.regions += a.regions;
         w.scanned += a.scanned;
         w.lost += a.lost;
-        w.suspect += a.suspect;
+        w.invalid += a.invalid;
+        w.probe_ns += a.ns_probe;
+        w.gaps.extend(gaps[..a.gaps_n as usize].iter().map(|g| (g.start as usize, g.end as usize)));
+        probe = 0;
         for r in &out[..a.regions as usize] {
             for block in r.start as usize / BLOCK..=(r.end as usize - 1) / BLOCK {
                 if w.blocks.last() != Some(&block) {
@@ -643,14 +690,24 @@ pub(crate) fn pass() {
     written.dedup();
     // The pages' other views (outside the lock, they take their own).
     let expanded: Vec<Vec<usize>> = written.iter().map(|&b| members(b)).collect();
-    let (ns, calls, regions, scanned, lost, suspect) = walks.iter().fold((0, 0, 0, 0, 0, 0), |a, w| (a.0 + w.ns, a.1 + w.calls, a.2 + w.regions, a.3 + w.scanned, a.4 + w.lost, a.5 + w.suspect));
+    let (ns, calls, regions, scanned, lost, invalid, probe_ns) = walks.iter().fold((0, 0, 0, 0, 0, 0, 0), |a, w| (a.0 + w.ns, a.1 + w.calls, a.2 + w.regions, a.3 + w.scanned, a.4 + w.lost, a.5 + w.invalid, a.6 + w.probe_ns));
     LOST.fetch_add(lost, Relaxed);
-    state(|s| {
+    let mut gaps: Vec<(usize, usize)> = walks.iter().flat_map(|w| w.gaps.iter().copied()).collect();
+    gaps.sort_unstable();
+    let done = state(|s| {
         s.done += 1;
         let done = s.done;
         for m in expanded.iter().flatten() {
             s.pending.insert(*m, done);
         }
+        if s.gap_hist.len() >= HISTORY {
+            s.gap_hist.pop_front();
+        }
+        s.gap_hist.push_back((done, gaps.clone()));
+        done
+    });
+    repair(lib, &gaps, done);
+    state(|s| {
         settle(s);
         s.owed.retain(|_, g| *g + 3 > done);
     });
@@ -662,9 +719,99 @@ pub(crate) fn pass() {
     count(CALLS, calls);
     count(REGIONS, regions);
     count(SCANNED, scanned);
-    count(SUSPECT, suspect);
+    count(INVALID, invalid);
+    count(PROBE_NS, probe_ns);
     count(THREADS, chunks.len() as u64);
     let _ = ns;
+}
+
+/// Parts of registered ranges the kernel does not have WP-allowed (the
+/// mapping under them was replaced without our being told, or is gone): a
+/// range that is still a view we know is registered again, the rest dropped
+/// from the registry. Re-registering arms the pages (32 ms per GiB), so only
+/// these ranges are.
+fn repair(lib: &Lib, gaps: &[(usize, usize)], pass: u64) {
+    if gaps.is_empty() {
+        return;
+    }
+    let _g = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    flush_locked(lib);
+    // (range, still a view)
+    let mut found: Vec<(usize, usize, bool)> = Vec::new();
+    state(|s| {
+        for &(a, b) in gaps {
+            let hit: Vec<(usize, usize)> = s.registered.range(..b).rev().take_while(|&(_, &e)| e > a).map(|(&x, &e)| (x.max(a), e.min(b))).collect();
+            for (x, y) in hit {
+                let mut at = x;
+                while at < y {
+                    let to = ((at / BLOCK + 1) * BLOCK).min(y);
+                    let view = !crate::inplace::pages_of(at / BLOCK * BLOCK).is_empty();
+                    match found.last_mut() {
+                        Some(l) if l.1 == at && l.2 == view => l.1 = to,
+                        _ => found.push((at, to, view)),
+                    }
+                    at = to;
+                }
+                s.cut(x, y);
+            }
+        }
+    });
+    let mut registered: Vec<(usize, usize)> = Vec::new();
+    let mut dropped: Vec<(usize, usize)> = found.iter().filter(|f| !f.2).map(|f| (f.0, f.1)).collect();
+    let views: Vec<(usize, usize)> = found.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
+    if !views.is_empty() {
+        let attempt = |list: &[(usize, usize)]| {
+            let ranges: Vec<[u64; 2]> = list.iter().map(|&(a, b)| [a as u64, (b - a) as u64]).collect();
+            let mut r = ManyRegArgs { ranges: ranges.as_ptr() as u64, n: ranges.len() as u64, ..Default::default() };
+            lib.call(CALL_REGISTER_MANY, &mut r);
+            REGISTERED.store(r.total_bytes, Relaxed);
+            r.bad == 0
+        };
+        if attempt(&views) {
+            registered = views;
+        } else {
+            // Some part is not mappable any more: piece by piece.
+            for (a, b) in views {
+                let mut at = a;
+                while at < b {
+                    let to = ((at / BLOCK + 1) * BLOCK).min(b);
+                    if attempt(&[(at, to)]) {
+                        registered.push((at, to));
+                    } else {
+                        dropped.push((at, to));
+                    }
+                    at = to;
+                }
+            }
+        }
+    }
+    let sum = |v: &[(usize, usize)]| v.iter().map(|r| (r.1 - r.0) as u64).sum::<u64>();
+    count(REREG, sum(&registered));
+    count(DROP_BYTES, sum(&dropped));
+    count(GAPS, (registered.len() + dropped.len()) as u64);
+    state(|s| {
+        for (list, ok) in [(&registered, true), (&dropped, false)] {
+            for &(a, b) in list {
+                if ok {
+                    s.cut(a, b);
+                    s.registered.insert(a, b);
+                }
+                s.event(a, b, if ok { "rereg" } else { "dropped" });
+                if s.rereg.len() >= REREG_KEPT {
+                    s.rereg.pop_front();
+                }
+                s.rereg.push_back((a, b, pass, ok));
+                if LOGGED[3].fetch_add(1, Relaxed) < EXAMPLES_GAPS {
+                    let since = s.since_event(Instant::now(), &[a / BLOCK * BLOCK], None).map_or("none kept".into(), |(d, k)| format!("{:.0} ms after a {k}", d.as_secs_f64() * 1e3));
+                    tracing::info!(
+                        "VICTORY_VIEW_SCAN example, registered but not WP-allowed: {a:#x}..{b:#x} ({} KiB), pass {pass}, {}; last event of its first block {since}",
+                        (b - a) >> 10,
+                        if ok { "registered again" } else { "dropped (not a view we know, or not mappable)" }
+                    );
+                }
+            }
+        }
+    });
 }
 
 /// A pass is done: the guards-only blocks it tells are raced (and consumed),
@@ -704,12 +851,16 @@ fn sort_out(s: &State, u: &Unresolved) {
     let kind = usize::from(cat != MISSED);
     let limit = if cat == MISSED { EXAMPLES } else { EXAMPLES_OTHER };
     if cat != NOT_CLEAN && LOGGED[kind].fetch_add(1, Relaxed) < limit {
-        let since = s.since_event(u.at, &u.views, None).map_or("none kept".into(), |d| format!("{:.0} ms", d.as_secs_f64() * 1e3));
+        let since = s.since_event(u.at, &u.views, None).map_or("none kept".into(), |(d, k)| format!("{:.0} ms ({k})", d.as_secs_f64() * 1e3));
+        let own = if u.views.is_empty() { vec![u.block * BLOCK] } else { u.views.clone() };
+        let hit = |a: usize, b: usize| own.iter().any(|&v| v < b && v + BLOCK > a);
+        let invalid: Vec<u64> = s.gap_hist.iter().filter(|(_, g)| g.iter().any(|&(a, b)| hit(a, b))).map(|p| p.0).collect();
+        let rereg = s.rereg.iter().rev().find(|r| hit(r.0, r.1)).map_or("never".into(), |r| format!("{} at pass {}", if r.3 { "re-registered" } else { "dropped" }, r.2));
         tracing::info!(
-            "VICTORY_VIEW_SCAN example, guards only ({name}): block {:#x} frame {} pass {} views {} {:x?} registered {} since an event of its views {since} fault {} ours {} asked {:#x}..{:#x}",
+            "VICTORY_VIEW_SCAN example, guards only ({name}): block {:#x} frame {} pass {} views {} {:x?} registered {} since an event of its views {since} fault {} ours {} asked {:#x}..{:#x}; WP-allowed at last pass {} (invalid in recent passes {invalid:?}), {rereg}",
             u.block * BLOCK, u.frame, u.done, u.views.len(), &u.views[..u.views.len().min(4)], u.registered,
             match u.faulted { None => "none", Some(true) => "our code", Some(false) => "title" },
-            u.ours, u.range.0 * BLOCK, u.range.1 * BLOCK
+            u.ours, u.range.0 * BLOCK, u.range.1 * BLOCK, !invalid.contains(&s.done)
         );
     }
 }
@@ -767,7 +918,7 @@ pub(crate) fn compare(first: usize, last: usize, guard: Option<&[usize]>) {
             } else {
                 n[UNEXPLAINED] += 1;
                 if LOGGED[2].fetch_add(1, Relaxed) < EXAMPLES {
-                    let since = s.since_event(at, &own, None).map_or("none kept".into(), |d| format!("{:.0} ms", d.as_secs_f64() * 1e3));
+                    let since = s.since_event(at, &own, None).map_or("none kept".into(), |(d, k)| format!("{:.0} ms ({k})", d.as_secs_f64() * 1e3));
                     tracing::info!(
                         "VICTORY_VIEW_SCAN example, scan only (unexplained): block {:#x} frame {frame} pass {done} views {} {:x?} registered {} since an event of its views {since} asked {:#x}..{:#x}",
                         c * BLOCK, views.len(), &views[..views.len().min(4)], s.overlaps(c * BLOCK, (c + 1) * BLOCK), first * BLOCK, last * BLOCK
@@ -807,7 +958,7 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "VICTORY_VIEW_SCAN (shadow) per frame: {:.1} askings compared ({:.2} not views); blocks written in both {:.1}; guards only: {:.2} startup, {:.2} near a map/remap, {:.2} many views, {:.2} ours, {:.1} no proof, {:.2} MISSED, {:.2} raced; scan only: {:.2} ours, {:.2} late, {:.2} unexplained; \
          since start (guards only): {} startup, {} near map/remap, {} many views, {} ours, {} no proof, {} MISSED, {} raced; scan only: {} unexplained, {} dropped waiting; \
-         pass {:.2} ms x {:.2} a frame ({:.2} ms each), {:.0} calls on {:.1} threads each, {:.1} regions, {:.0} MB walked, {} bytes suspect, {} lost to remaps; \
+         pass {:.2} ms x {:.2} a frame ({:.2} ms each), {:.0} calls on {:.1} threads each, {:.1} regions, {:.0} MB walked, {:.2} ms pre-scan WP-allowed a pass, {:.1} MB invalid a pass ({} ranges, {} MB re-registered, {} MB dropped since start), {} bytes lost to failed scans; \
          registered {:.1} MB in {ranges} ranges ({merged} joined, {} in the unixlib), {reg_views} views in {reg_calls} batches {:.1} ms this period ({:.1} ms in all: ioctl register {:.1} ms in {}, write-protect {:.1} ms in {}; {} bytes refused), {unreg} unregistrations; {pending} pending, {owed} owed, {waiting} waiting",
         f(ASKS),
         f(GUARD_NONE),
@@ -838,7 +989,11 @@ pub(crate) fn line(frames: f64) {
         c[THREADS] / passes,
         c[REGIONS] / passes,
         c[SCANNED] / 1e6 / passes,
-        t(SUSPECT),
+        c[PROBE_NS] / 1e6 / passes,
+        c[INVALID] / 1e6 / passes,
+        t(GAPS),
+        t(REREG) / 1_000_000,
+        t(DROP_BYTES) / 1_000_000,
         LOST.load(Relaxed),
         REGISTERED.load(Relaxed) as f64 / 1e6,
         st.ranges,

@@ -106,11 +106,25 @@ static void do_unregister(uint64_t a, uint64_t len) {
   if (uffd >= 0) { struct uffdio_range r = {a, len}; ioctl(uffd, UFFDIO_UNREGISTER, &r); }
   reg_cut(a, a + len);
 }
+// Without PM_SCAN_CHECK_WPASYNC the kernel skips VMAs that are not WP-async
+// registered (with it, the first such VMA fails the whole call with EPERM
+// after the pages of the VMAs before it were already reset: writes lost).
 static long pscan(uint64_t a, uint64_t b, struct page_region *out, uint64_t cap, int reset, uint64_t *walk_end) {
   struct pm_scan_arg s; memset(&s, 0, sizeof s); s.size = sizeof s;
-  s.flags = reset ? PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC : PM_SCAN_CHECK_WPASYNC;
+  s.flags = reset ? PM_SCAN_WP_MATCHING : 0;
   s.start = a; s.end = b; s.vec = (uintptr_t)out; s.vec_len = cap;
   s.category_mask = PAGE_IS_WRITTEN; s.return_mask = PAGE_IS_WRITTEN;
+  long n = ioctl(pmap, PAGEMAP_SCAN, &s);
+  if (n < 0) return -errno;
+  *walk_end = s.walk_end;
+  return n;
+}
+// The parts of [a, b) that are not WP-allowed (not registered, replaced, or
+// not mapped). Decided per VMA, so nearly free over allowed memory.
+static long pprobe(uint64_t a, uint64_t b, struct page_region *out, uint64_t cap, uint64_t *walk_end) {
+  struct pm_scan_arg s; memset(&s, 0, sizeof s); s.size = sizeof s;
+  s.start = a; s.end = b; s.vec = (uintptr_t)out; s.vec_len = cap;
+  s.category_mask = PAGE_IS_WPALLOWED; s.category_inverted = PAGE_IS_WPALLOWED; s.return_mask = PAGE_IS_WPALLOWED;
   long n = ioctl(pmap, PAGEMAP_SCAN, &s);
   if (n < 0) return -errno;
   *walk_end = s.walk_end;
@@ -239,48 +253,52 @@ static NTSTATUS f_register_many(void *p) {
   return x->err ? STATUS_FAIL : STATUS_SUCCESS;
 }
 
-// scan_many: walks the given ranges (which must be registered; the caller
-// merges touching ones), no lock, callable from several threads. A range
-// that fails (something in it not registered any more) is redone by 64 KiB
-// pieces and the failing pieces are dropped (lost). Stops when out is full:
-// resume is where to continue (0 when done).
-struct many_scan_args { uint64_t ranges, n, out, cap, reset, regions, resume, scanned, ns, lost, calls, suspect; int32_t err, pad; };
+// scan_many: walks the given ranges (which should be registered; the caller
+// merges touching ones), no lock, callable from several threads. Parts that
+// are not WP-allowed any more are skipped by the kernel (no bits lost) and
+// reported in gaps (struct page_region array, probed per range first, a few
+// ms at most). Stops when out is full: resume is where to continue (0 when
+// done). lost: bytes whose scan failed.
+struct many_scan_args { uint64_t ranges, n, out, cap, reset, probe, regions, resume, scanned, ns, lost, calls, invalid, gaps, gaps_cap, gaps_n, ns_probe; int32_t err, pad; };
 static NTSTATUS f_scan_many(void *p) {
   struct many_scan_args *x = p;
   uint64_t t = now_ns();
   uint64_t (*in)[2] = (void *)(uintptr_t)x->ranges;
   struct page_region *out = (struct page_region *)(uintptr_t)x->out;
-  uint64_t n = 0;
-  x->regions = x->scanned = x->lost = x->calls = x->resume = x->suspect = 0; x->err = 0;
+  struct page_region *gaps = (struct page_region *)(uintptr_t)x->gaps;
+  uint64_t n = 0, gn = 0, probe_ns = 0;
+  x->regions = x->scanned = x->lost = x->calls = x->resume = x->invalid = x->gaps_n = x->ns_probe = 0; x->err = 0;
   if (uffd < 0) { x->err = -EBADF; return STATUS_FAIL; }
+  // probe: all the ranges first (a resumed call does not repeat it).
+  for (uint64_t i = 0; x->probe && gaps && i < x->n; i++) {
+    uint64_t t0 = now_ns(), from = in[i][0], b = in[i][1];
+    while (from < b) {
+      uint64_t walk = b;
+      x->calls++;
+      long r = pprobe(from, b, gaps + gn, x->gaps_cap - gn, &walk);
+      if (r < 0) break;
+      for (long k = 0; k < r; k++) x->invalid += gaps[gn + k].end - gaps[gn + k].start;
+      gn += r;
+      if (walk >= b || walk <= from || gn >= x->gaps_cap) break;
+      from = walk;
+    }
+    probe_ns += now_ns() - t0;
+  }
   for (uint64_t i = 0; i < x->n; i++) {
     uint64_t a = in[i][0], b = in[i][1];
     while (a < b) {
       if (n >= x->cap) { x->resume = a; goto done; }
       uint64_t walk = b;
       x->calls++;
-      long r = pscan(a, b, out + n, x->cap - n, x->reset, &walk);
-      if (r < 0) {
-        // The kernel drops what it found before the failing mapping (and has
-        // reset those pages' bits): the whole range is suspect.
-        x->suspect += b - a;
-        for (uint64_t q = a; q < b; q += BLK) {
-          uint64_t e = q + BLK < b ? q + BLK : b, w = e;
-          if (n >= x->cap) { x->resume = q; goto done; }
-          x->calls++;
-          long k = pscan(q, e, out + n, x->cap - n, x->reset, &w);
-          if (k < 0) { x->lost += e - q; pthread_mutex_lock(&mu); reg_cut(q, e); pthread_mutex_unlock(&mu); }
-          else { n += k; x->scanned += w - q; if (w < e) { x->resume = w; goto done; } }
-        }
-        break;
-      }
+      long r = pscan(a, b, out + n, x->cap - n, x->reset != 0, &walk);
+      if (r < 0) { x->lost += b - a; break; }
       n += r; x->scanned += walk - a;
       if (walk < b) { x->resume = walk; goto done; }
       a = b;
     }
   }
 done:
-  x->regions = n;
+  x->regions = n; x->gaps_n = gn; x->ns_probe = probe_ns;
   __atomic_add_fetch(&lost_total, x->lost, __ATOMIC_RELAXED);
   x->ns = now_ns() - t;
   return STATUS_SUCCESS;
@@ -362,13 +380,14 @@ static NTSTATUS f_self_test(void *p) {
       CHECK(10, st == 0 && ra.merged == 2 && ra.total_bytes >= 3 * BLK);
       C[BLK + PG] = 1; C[2 * BLK + PG] = 1; C[3 * BLK + 5 * PG] = 1;
       uint64_t sr[1][2] = {{(uintptr_t)C, (uintptr_t)C + L}};
-      struct page_region rr[8];
-      struct many_scan_args sa = {.ranges = (uintptr_t)sr, .n = 1, .out = (uintptr_t)rr, .cap = 8, .reset = 1};
+      struct page_region rr[8], gp[4];
+      struct many_scan_args sa = {.ranges = (uintptr_t)sr, .n = 1, .out = (uintptr_t)rr, .cap = 8, .reset = 1, .probe = 1, .gaps = (uintptr_t)gp, .gaps_cap = 4};
       st = f_scan_many(&sa);
-      CHECK(11, st == 0 && sa.lost == BLK && sa.suspect == L && sa.regions >= 1 && rr[sa.regions - 1].start == (uintptr_t)C + 3 * BLK + 5 * PG); // (block 1's write is lost with the failed walk)
-      sa.reset = 1; sa.regions = 0;
+      // The gap (block 2, plain mapping) is skipped without losing block 1's write, and reported.
+      CHECK(11, st == 0 && sa.lost == 0 && sa.invalid == BLK && sa.gaps_n == 1 && gp[0].start == (uintptr_t)C + 2 * BLK && sa.regions == 2 && rr[0].start == (uintptr_t)C + BLK + PG && rr[1].start == (uintptr_t)C + 3 * BLK + 5 * PG);
+      sa.probe = 0; sa.regions = 0;
       st = f_scan_many(&sa);
-      CHECK(12, st == 0 && sa.regions == 0); // reset worked; the gap is out of the registry now
+      CHECK(12, st == 0 && sa.regions == 0 && sa.gaps_n == 0); // reset worked, no probe
       uint64_t two[2][2] = {{(uintptr_t)C, (uintptr_t)C + 2 * BLK}, {(uintptr_t)C + 3 * BLK, (uintptr_t)C + L}};
       C[PG] = 1; C[3 * BLK + 9 * PG] = 1;
       struct many_scan_args sb = {.ranges = (uintptr_t)two, .n = 2, .out = (uintptr_t)rr, .cap = 1, .reset = 1};
@@ -381,6 +400,51 @@ static NTSTATUS f_self_test(void *p) {
       munmap(C, L);
     }
     if (fd2 >= 0) close(fd2);
+  }
+  // Gap test: [reg][plain][reg][hole][reg] of one memfd (also mapped a second time, unregistered):
+  // one reset scan over all of it loses nothing; the plain mapping and the hole are reported;
+  // registered memory never touched is not a gap, and a write to it is seen.
+  {
+    const size_t L = 5 * BLK;
+    int fd3 = memfd_create("victory_uffd_test3", 0);
+    char *D = MAP_FAILED, *E = MAP_FAILED;
+    if (fd3 >= 0 && !ftruncate(fd3, L)) { D = mmap(0, L, PROT_READ | PROT_WRITE, MAP_SHARED, fd3, 0); E = mmap(0, L, PROT_READ | PROT_WRITE, MAP_SHARED, fd3, 0); }
+    if (D != MAP_FAILED && E != MAP_FAILED) {
+      munmap(D + 3 * BLK, BLK);
+      uint64_t bad3 = 0;
+      do_register((uintptr_t)D, BLK, &bad3); do_register((uintptr_t)D + 2 * BLK, BLK, &bad3); do_register((uintptr_t)D + 4 * BLK, BLK, &bad3);
+      D[PG] = 1; D[BLK + PG] = 1; D[2 * BLK + 7 * PG] = 1; D[4 * BLK + 15 * PG] = 1; E[3 * PG] = 1;
+      struct page_region rr[8], gp[8];
+      uint64_t sr[1][2] = {{(uintptr_t)D, (uintptr_t)D + L}};
+      pthread_mutex_unlock(&mu);
+      struct many_scan_args sa = {.ranges = (uintptr_t)sr, .n = 1, .out = (uintptr_t)rr, .cap = 8, .reset = 1, .probe = 1, .gaps = (uintptr_t)gp, .gaps_cap = 8};
+      NTSTATUS st = f_scan_many(&sa);
+      CHECK(14, st == 0 && sa.lost == 0 && sa.regions == 3 && rr[0].start == (uintptr_t)D + PG && rr[1].start == (uintptr_t)D + 2 * BLK + 7 * PG && rr[2].start == (uintptr_t)D + 4 * BLK + 15 * PG
+                && sa.gaps_n >= 1 && sa.invalid >= BLK && gp[0].start == (uintptr_t)D + BLK);
+      // fresh, never touched, registered: no gap; the first write is seen.
+      int fd4 = memfd_create("victory_uffd_test4", 0);
+      char *F = MAP_FAILED;
+      if (fd4 >= 0 && !ftruncate(fd4, 2 * BLK)) F = mmap(0, 2 * BLK, PROT_READ | PROT_WRITE, MAP_SHARED, fd4, 0);
+      if (F != MAP_FAILED) {
+        uint64_t bad4 = 0;
+        pthread_mutex_lock(&mu); do_register((uintptr_t)F, 2 * BLK, &bad4); pthread_mutex_unlock(&mu);
+        uint64_t fr[1][2] = {{(uintptr_t)F, (uintptr_t)F + 2 * BLK}};
+        struct many_scan_args sf = {.ranges = (uintptr_t)fr, .n = 1, .out = (uintptr_t)rr, .cap = 8, .reset = 1, .probe = 1, .gaps = (uintptr_t)gp, .gaps_cap = 8};
+        f_scan_many(&sf);
+        long clean = sf.regions;
+        F[BLK + 3 * PG] = 1;
+        f_scan_many(&sf);
+        CHECK(15, sf.invalid == 0 && clean == 0 && sf.regions == 1 && rr[0].start == (uintptr_t)F + BLK + 3 * PG);
+        pthread_mutex_lock(&mu); do_unregister((uintptr_t)F, 2 * BLK); pthread_mutex_unlock(&mu);
+        munmap(F, 2 * BLK);
+      }
+      if (fd4 >= 0) close(fd4);
+      pthread_mutex_lock(&mu);
+      do_unregister((uintptr_t)D, L);
+    }
+    if (D != MAP_FAILED) munmap(D, L);
+    if (E != MAP_FAILED) munmap(E, L);
+    if (fd3 >= 0) close(fd3);
   }
 out:
   if (A != MAP_FAILED) { do_unregister((uintptr_t)A, len); munmap(A, len); }
