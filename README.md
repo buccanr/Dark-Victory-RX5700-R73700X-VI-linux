@@ -6,7 +6,8 @@ for an AMD Radeon RX 5700 (RDNA1, 8 GB) and a Ryzen 7 3700X.**
 VIctory is a compatibility layer that runs an Xbox Series title from files the
 user supplies. Dark VIctory tunes it for mid-range AMD cards on Windows. This
 fork runs it on Linux through Proton and targets a card the upstream work does
-not cover: RDNA1 has **no mesh shaders** and no hardware ray tracing.
+not cover: RDNA1 has **no mesh shaders**, no shader barycentrics and no
+hardware ray tracing.
 
 **This repository contains no game files, code, or assets.** You need your own
 copy of the game. This project is not affiliated with or endorsed by the game's
@@ -18,46 +19,85 @@ Render the whole scene on the RX 5700 within its **8 GB of VRAM**, with up to
 **24 GB of system RAM** in use.
 
 The title draws much of its world geometry (the ground first of all) with mesh
-shaders. RDNA1 has none, so those draws and their indirect dispatches are dropped
-today and the ground is missing. Restoring them means running each mesh program
-as a compute pass that writes its triangles to a buffer and drawing them with an
-ordinary vertex shader, in a fixed amount of VRAM.
+shaders, which RDNA1 does not have. This fork now runs each mesh program as a
+compute pass that writes its triangles to a fixed buffer and draws them with an
+ordinary vertex shader (the *mesh expansion*), so that geometry is drawn.
 
-## Status (November 2026)
+## Status (November 29, 2026)
 
 | | |
 |---|---|
-| Boot, menus, intro | Runs under Proton Experimental |
-| Frame rate | 1.5–2.3 FPS in the intro (Series X profile, 1080p) |
-| Mesh-shader geometry | **Missing**: those pipelines are refused on RDNA1 |
+| Boot, menus, intro, prologue, open world | Runs under Proton Experimental |
+| Frame rate | About **7–10 FPS** in the open world (Series X profile, 1440p output, scene scale 2/3) |
+| Mesh-shader geometry | **Drawn** through the mesh expansion: ground, buildings, characters |
+| RAM / VRAM | About 5 GB private bytes, steady; VRAM 7.2–7.8 GB of 8 GB |
+| Faces, some doors and hair | Partly missing: their pixel shaders need barycentrics (see below) |
 | Ray tracing, FSR 4, frame generation | Off (not supported on RDNA1) |
 
-Mesh-shader emulation work:
-
-- A first attempt in this fork (compute pass + vertex pull, scratch buffers per
-  command list) was dropped: VRAM grew to about 17 GB against the 8 GB budget.
-- Now under evaluation: the portable mesh expansion of
-  [ITzNomadic/VIctory](https://github.com/ITzNomadic/VIctory) (from
-  [DanShag/deVIant](https://github.com/DanShag/deVIant)). It uses one fixed
-  128 MiB expansion buffer shared by all command lists, places indirect work in
-  it on the GPU and draws many mesh draws behind one barrier pair. Under Proton
-  its pipeline workers currently die from runaway recursion; that is being
-  traced before any of it is ported here.
+The frame is bound by the CPU submit thread (about 70–100 ms of a 105–117 ms
+frame is preparation: buffer refreshes, snapshots, write-watch guards), not by
+the GPU. Barriers are about 0.05% of the GPU frame. Current work is on the
+branch `cpu-work`.
 
 ## Reference machine
 
 | Component | Tested configuration |
 |---|---|
 | OS | Fedora Linux 44, kernel 7.3 |
-| Runtime | Proton Experimental with the patched wineserver below |
+| Runtime | Proton Experimental with the patched wineserver below and vkd3d-proton master (71cae09 or later) |
 | CPU | AMD Ryzen 7 3700X, 16 logical processors |
-| GPU | AMD Radeon RX 5700, 8 GB, RDNA1 (RADV) |
+| GPU | AMD Radeon RX 5700, 8 GB, RDNA1 (RADV), 150 W power limit |
 | RAM | 32 GB (up to 24 GB for the game) |
-| Output | 1920×1080 |
+| Output | 1920×1080 monitor; the title presents 2560×1440 with `VICTORY_OUTPUT=1440p` |
 | Console profile | Xbox Series X (Series S gives a black picture: the title loads its own Xbox upscaler) |
 
-## Linux changes
+## Linux and RDNA1 changes
 
+- **Mesh expansion** (`crates/victory-shader/src/emit/mesh_expand.rs`,
+  `crates/victory-gpu/src/mesh_expansion.rs`), ported from
+  [ITzNomadic/VIctory](https://github.com/ITzNomadic/VIctory) (from
+  [DanShag/deVIant](https://github.com/DanShag/deVIant)). A mesh program is also
+  translated as a compute program writing one fixed-size record per group, and a
+  vertex shader pulls the triangle corners from that record. Records go to a ring
+  of two buffers (`VICTORY_MESH_EXPANSION_MB`, default 128 MiB; 64 is used here).
+  Indirect mesh draws go through a small pass that writes the dispatch and draw
+  arguments. All 174 mesh programs of a run of the title expand.
+  `VICTORY_MESH_EXPANSION=0` refuses mesh pipelines as before;
+  `VICTORY_MESH_EXPANSION_SKIP=<hashes>` leaves chosen mesh shaders unexpanded.
+  A first attempt in this fork, with scratch buffers per command list, was dropped
+  because VRAM grew to about 17 GB.
+- **`VICTORY_MESH_BATCH=1`** (off by default; relies on vkd3d-proton): each
+  expanded draw's records get their own offset in the buffer, with one UAV barrier
+  between pass and draw instead of a transition pair. With
+  `VICTORY_MESH_BATCH_KB=1024` it gave about +1 FPS. Lists now also close the
+  expansion buffers back to the common state.
+- **Passed barycentrics** (`crates/victory-shader/src/emit/barygs.rs`, after
+  [cyberclanker/victory-rhi](https://github.com/cyberclanker/victory-rhi) 30438d1):
+  RADV on RDNA1 has no `VK_KHR_fragment_shader_barycentric`, and 205 pixel shaders
+  read barycentrics. When `OPTIONS3.BarycentricsSupported` is false (or
+  `VICTORY_PASSED_BARY=1`), the expansion vertex shader or a geometry stage passes
+  them in. Shaders that read other corners' values (`attributeAtVertex`) are still
+  refused; `VICTORY_BARY_FLAT=1` approximates them with the provoking vertex.
+- **Output and scene scale** (`apps/victory/src/output_scale.rs`, Series X only,
+  off by default, after DexNom/VIctory and cyberclanker/victory-rhi): on Series X
+  the title presents 3840×2160 with a 2560×1440 scene, whatever
+  `VICTORY_DISPLAY_MODE` says. `VICTORY_OUTPUT=1440p` patches the output mode and
+  `VICTORY_RENDER_SCALE=0.2..1` the temporal scene scale. 1440p at 0.6667 was the
+  best (8 FPS, steadier). `VICTORY_OUTPUT=1080p` makes the title crash at startup
+  and is unusable.
+- **Screen-tile pass**: one title indirect pass (vertex shader `24abbd85477b8da6`)
+  hangs the GPU (gfx ring timeout, sometimes a full GPU reset) when the world opens
+  up past the beach. Indirect draws whose vertex shader ignores the instance are
+  now held to one instance (`VICTORY_INSTANCE_BLIND`, `VICTORY_ONE_INSTANCE`), but
+  the hang remains, so runs skip that pass with
+  `VICTORY_SKIP_PIPELINES=24abbd85477b8da6` (diagnostics build).
+- **`VICTORY_ALLOCATOR_TRIM=1`** (off by default, from
+  [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
+  and skornuta/victory-memory-stack): renews old host command allocators and trims
+  idle pools. Not needed so far.
+- **`VICTORY_INDIRECT_MERGE=1`** (off by default, from VIctory-NVIDIA 28f6e25):
+  joins back-to-back one-record indirect executions. This title records other calls
+  between them, so none could join.
 - **wineserver view tree** (`linux/wine/`): Wine's per-process view list is walked
   on every map and unmap, and VIctory keeps tens of thousands of views. The patch
   indexes them in a red-black tree. wineserver fell from 25% to 0.7% of samples,
@@ -65,10 +105,13 @@ Mesh-shader emulation work:
   1.1–1.5 to 1.5–2.3 FPS. `linux/wine/build-wineserver.sh` builds it from the Valve
   Wine tag of the installed Proton Experimental into a copy named
   "Proton - Experimental (victory)".
+- **vkd3d-proton master**: the dxil-spirv in Proton Experimental's vkd3d-proton
+  (30b0eb9) recurses forever on some of the expansion's compute shaders and kills
+  the pipeline workers. vkd3d-proton 71cae09 fixes it; cross-build it and copy its
+  DLLs into the patched Proton copy until Proton Experimental ships a newer one.
 - **`VICTORY_INPLACE=0`**, not Dark VIctory's 2: on Linux each host-memory import
   is a userptr buffer the amdgpu driver re-checks at every submission (66% of CPU
   in `amdgpu_hmm_range_get_pages`). 0 took the intro from 0.3–0.7 to 1.1–1.5 FPS.
-- **Series X profile and 1080p display mode**, without FidelityFX.
 
 ## Build and run on Linux
 
@@ -83,11 +126,37 @@ linux/wine/build-wineserver.sh   # once per Proton Experimental update
 Run it with Proton from a batch file (Proton gives console programs no terminal),
 with `VICTORY_CACHE_DIR` and `VICTORY_DATA_DIR` set, Microsoft's
 `d3dcompiler_47.dll` next to `victory.exe` (`WINEDLLOVERRIDES=d3dcompiler_47=n,b`;
-Wine's own cannot compile the runtime's helper shaders), `VICTORY_INPLACE=0` and:
+Wine's own cannot compile the runtime's helper shaders), and:
 
 ```bat
 victory.exe run "Z:\path\to\game_scarlett_master.exe" --execute --console series-x
 ```
+
+Settings used on the reference machine:
+
+| Setting | Value | Why |
+|---|---|---|
+| `VICTORY_INPLACE` | `0` | userptr imports are re-checked at every submission |
+| `VICTORY_OUTPUT` / `VICTORY_RENDER_SCALE` | `1440p` / `0.6667` | best frame rate and stability |
+| `VICTORY_MESH_BATCH` / `VICTORY_MESH_BATCH_KB` | `1` / `1024` | fewer barrier pairs |
+| `VICTORY_MESH_EXPANSION_MB` | `64` | VRAM room |
+| `VICTORY_SKIP_PIPELINES` | `24abbd85477b8da6` | avoids the screen-tile GPU hang |
+| `VICTORY_CARD_BUFFERS_MB` | `768` | halves the copy-back time (8–10 FPS) |
+| `VICTORY_TEXTURE_ROOM_PERCENT` / `VICTORY_TEXTURE_BUDGET_MB` | `78` / `1700` | keeps VRAM under 8 GB on a first visit to a scene |
+| `VICTORY_MEMORY_CARD_MB` | `512` | VRAM room |
+
+Also set the kernel parameter `amdgpu.lockup_timeout=10000`, so that a GPU hang is
+less likely to take the desktop down with it. Keep vkd3d breadcrumbs
+(`VKD3D_CONFIG=breadcrumbs`) for short hang hunts: with them, RAM grows to 14–21 GB.
+
+### Known limitations on Linux
+
+- Faces, some doors and hair are missing: about 220 pixel shaders read other
+  corners' attributes, which the passed barycentrics do not cover yet.
+- Textures can be missing or late: the VRAM caps that keep the card under 8 GB
+  leave some title textures without room.
+- The screen-tile pass is skipped, which may leave some effect undrawn.
+- Frame rate is limited by CPU preparation and swings with the scene.
 
 ## Upstream Dark VIctory (Windows, RX 6600)
 
@@ -250,6 +319,13 @@ and authorship remain acknowledged.
 - **Geckomacabre** and **cxy0072019-sketch**: texture read-back.
 - **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)**: upload-pool growth
   and memory-admission work adapted for the Dark experiments.
+- **[ITzNomadic/VIctory](https://github.com/ITzNomadic/VIctory)** and
+  **[DanShag/deVIant](https://github.com/DanShag/deVIant)**: the portable mesh
+  expansion ported here.
+- **[cyberclanker/victory-rhi](https://github.com/cyberclanker/victory-rhi)**:
+  passed barycentrics and the render-scale patch.
+- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**
+  and **skornuta** (victory-memory-stack): allocator trimming and indirect merging.
 - **[XCL](https://github.com/ivall/xcl)** was studied for platform behavior; no XCL
   code is included here.
 - Dark fork maintenance and RX 6600/i7-14700KF tuning: **darksidexc**.
