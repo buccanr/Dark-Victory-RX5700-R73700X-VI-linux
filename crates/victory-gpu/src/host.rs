@@ -9598,11 +9598,22 @@ impl Batch {
 /// Copies a large, wholly mapped source range with the platform's optimized
 /// `memcpy` while the runtime is kept from remapping it. False leaves the
 /// destination untouched so the caller can use [`copy_mapped`]'s sparse read.
+#[track_caller]
 pub(crate) fn copy_mapped_stable(dst: *mut u8, src: *const u8, len: usize) -> bool {
     const MIN: usize = 4 << 20;
     if len < MIN {
         return false;
     }
+    if copy_mapped_stable_inner(dst, src, len) {
+        if crate::fetchstat::on() {
+            crate::fetchstat::read(src as usize, len, std::panic::Location::caller().file());
+        }
+        return true;
+    }
+    false
+}
+
+fn copy_mapped_stable_inner(dst: *mut u8, src: *const u8, len: usize) -> bool {
     #[cfg(feature = "diagnostics")]
     if crate::copystat::mode() != 0 {
         return false;
@@ -9641,7 +9652,11 @@ pub(crate) fn copy_mapped_stable(dst: *mut u8, src: *const u8, len: usize) -> bo
 /// reports an unmapped page instead of faulting. Asking `VirtualQuery` first
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
+#[track_caller]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    if !title_dst && crate::fetchstat::on() {
+        crate::fetchstat::read(src as usize, len, std::panic::Location::caller().file());
+    }
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
@@ -9793,7 +9808,11 @@ fn zero(to: *mut u8, n: usize) {
 
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
+#[track_caller]
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
+    if crate::fetchstat::on() {
+        crate::fetchstat::read(src as usize, dst.len(), std::panic::Location::caller().file());
+    }
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
@@ -9802,7 +9821,11 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// runtime remaps title memory (the kernel, or a copy that takes the fault,
 /// reads). What the runtime's record says is mapped is read in one go each,
 /// and by pieces where that fails; memory it has no record of by pieces.
+#[track_caller]
 pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
+    if crate::fetchstat::on() {
+        crate::fetchstat::read(src as usize, dst.len(), std::panic::Location::caller().file());
+    }
     let (start, len) = (src as usize, dst.len());
     let mut got = 0;
     let mut covered = 0;
@@ -10232,6 +10255,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        crate::fetchstat::frame();
         let now = std::time::Instant::now();
         if let Some(last) = self.last_present.replace(now) {
             let interval = now.duration_since(last);
@@ -10272,6 +10296,7 @@ impl Meter {
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
         );
         crate::indirect::merge::line(frames);
+        crate::fetchstat::line(frames);
         {
             let [direct, indirect, groups, too_big, placed, runs, barriers] =
                 crate::mesh_expansion::take_counts().map(|n| n as f64 / frames);
