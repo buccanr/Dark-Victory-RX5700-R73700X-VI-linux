@@ -493,6 +493,50 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
+    /// `VICTORY_TABLE_MEMO`: what [`State::tables`] derives from a stage's
+    /// used-resource list alone, for the last lists it saw.
+    plans: Vec<std::sync::Arc<TablePlan>>,
+}
+
+/// What [`State::tables`] works out of a used-resource list and nothing
+/// else (no title memory, no root, no heap, no list state), so that a list
+/// equal to one seen before has the same plan.
+struct TablePlan {
+    used: Vec<UsedResource>,
+    /// Slots with a constant buffer in a table, in first-use order.
+    cbv_slots: Vec<u8>,
+    /// For each slot with a table entry: (slot, places among `used`, the
+    /// highest entry index (offset / 8), whether an entry is a UAV).
+    slots: Vec<(u8, Vec<u16>, u32, bool)>,
+}
+
+impl TablePlan {
+    fn of(used: &[UsedResource]) -> TablePlan {
+        let mut cbv_slots = Vec::new();
+        let mut slots: Vec<(u8, Vec<u16>, u32, bool)> = Vec::new();
+        for (i, u) in used.iter().enumerate().filter(|(_, u)| u.root == RootType::Table) {
+            if u.kind == ResourceType::Cbv && !cbv_slots.contains(&u.slot) {
+                cbv_slots.push(u.slot);
+            }
+            let at = match slots.iter().position(|s| s.0 == u.slot) {
+                Some(at) => at,
+                None => {
+                    slots.push((u.slot, Vec::new(), 0, false));
+                    slots.len() - 1
+                }
+            };
+            let s = &mut slots[at];
+            s.1.push(i as u16);
+            s.2 = s.2.max(u.table_offset_dwords / 8);
+            s.3 |= u.kind == ResourceType::Uav;
+        }
+        TablePlan { used: used.to_vec(), cbv_slots, slots }
+    }
+}
+
+/// Whether [`TablePlan`]s are used (`VICTORY_TABLE_MEMO=1`).
+fn table_memo() -> bool {
+    crate::drawcost::table_memo()
 }
 
 impl Drop for State {
@@ -3638,10 +3682,36 @@ impl State {
         compute: bool,
     ) -> Few<(u8, u32), 16> {
         let tables = |u: &&UsedResource| u.root == RootType::Table;
+        // The plan is a pure function of `used` (compared whole, never by
+        // address). It leaves out everything that reads title memory, roots,
+        // heaps or list state: the record hash, `selected` (the constants of
+        // indexed views), the host-heap span check, `readable` and every
+        // mark, which all still run at every draw below.
+        let plan = table_memo().then(|| {
+            let found = self.plans.iter().position(|p| p.used == used);
+            crate::drawcost::count(&crate::drawcost::TABLES, found.is_some());
+            match found {
+                Some(at) => self.plans[at].clone(),
+                None => {
+                    let plan = std::sync::Arc::new(TablePlan::of(used));
+                    if self.plans.len() >= 8 {
+                        self.plans.remove(0);
+                    }
+                    self.plans.push(plan.clone());
+                    plan
+                }
+            }
+        });
         let mut fresh: Few<u8, 16> = Few::default();
-        for u in used.iter().filter(tables).filter(|u| u.kind == ResourceType::Cbv) {
-            if !fresh.contains(&u.slot) {
-                fresh.push(u.slot);
+        if let Some(plan) = &plan {
+            for &slot in &plan.cbv_slots {
+                fresh.push(slot);
+            }
+        } else {
+            for u in used.iter().filter(tables).filter(|u| u.kind == ResourceType::Cbv) {
+                if !fresh.contains(&u.slot) {
+                    fresh.push(u.slot);
+                }
             }
         }
         // Tables reaching past a host heap smaller than the title's (the
@@ -3678,8 +3748,15 @@ impl State {
             };
             // (Their places among `used`.)
             let mut places: Few<u16, 32> = Few::default();
-            for (i, _) in used.iter().enumerate().filter(|(_, u)| tables(u) && u.slot == slot) {
-                places.push(i as u16);
+            let planned = plan.as_ref().and_then(|p| p.slots.iter().find(|s| s.0 == slot));
+            if let Some((_, at, _, _)) = planned {
+                for &i in at {
+                    places.push(i);
+                }
+            } else {
+                for (i, _) in used.iter().enumerate().filter(|(_, u)| tables(u) && u.slot == slot) {
+                    places.push(i as u16);
+                }
             }
             let entries = || places.iter().map(|&i| &used[usize::from(i)]);
             let Some(heap) = self.heap_of(table) else {
@@ -3707,12 +3784,10 @@ impl State {
                 .collect();
             selected.sort_unstable();
             selected.dedup();
-            let n = entries()
-                .map(|u| u.table_offset_dwords / 8)
-                .chain(selected.last().copied())
-                .max()
-                .unwrap_or(0)
-                + 1;
+            let n = match planned {
+                Some((_, _, most, _)) => (*most).max(selected.last().copied().unwrap_or(0)),
+                None => entries().map(|u| u.table_offset_dwords / 8).chain(selected.last().copied()).max().unwrap_or(0),
+            } + 1;
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > crate::descriptor::host::DYNAMIC
                 || last.and_then(|handle| heap.index(handle)).is_none()
@@ -3736,7 +3811,11 @@ impl State {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
-                let once = ready_once() && selected.is_empty() && entries().all(|u| u.kind != ResourceType::Uav);
+                let no_uav = match planned {
+                    Some((_, _, _, uav)) => !*uav,
+                    None => entries().all(|u| u.kind != ResourceType::Uav),
+                };
+                let once = ready_once() && selected.is_empty() && no_uav;
                 if once
                     && known.epoch == list.epoch()
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)

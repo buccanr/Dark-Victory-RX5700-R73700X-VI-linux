@@ -5405,6 +5405,9 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
+/// Tags the length of a `find_known` ask in [`FOUND`]'s key.
+const KNOWN_ASK: u64 = 1 << 63;
+
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 1024;
 
@@ -5559,7 +5562,9 @@ pub(crate) fn find_known(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if len <= 1 {
         return find(address, len);
     }
-    lookup_with(address, len, true, known_grid(len), false, 1)
+    // `VICTORY_FIND_QUICK_KNOWN=1`: the thread's answer cache is used, under a key
+    // of its own (see `lookup_with`).
+    lookup_with(address, len, true, known_grid(len), crate::drawcost::find_quick_known(), 1)
 }
 
 pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
@@ -5590,8 +5595,39 @@ fn lookup_with(
     registered_len: u64,
 ) -> Option<Arc<Shadow>> {
     let quick = use_quick && quick_find();
-    if quick && let Some(shadow) = found(address, len) {
+    // Why the cache is right for `find_known` (`registered_len == 1` with
+    // `len > 1`; `VICTORY_FIND_QUICK_KNOWN`):
+    //
+    // - What is cached is only the answer of the registered-buffer branch
+    //   below when the buffer's copy exists: the first of the 64 buffers
+    //   starting at or below `address`, innermost first, whose end is at or
+    //   past `address + registered_len`. That is a function of `address` and
+    //   `registered_len` alone. `len` and `sized_grid` matter only to the
+    //   `loose` branch (windows outside buffers), whose answers are never
+    //   remembered, so a cached answer does not depend on the grid.
+    // - `lookup` (registered_len == len) and `find_known` (registered_len ==
+    //   1) share the cache's (address, len) key space but ask different
+    //   questions (a buffer that holds `len` bytes against one that holds a
+    //   byte), and may get different buffers where buffers nest. So the
+    //   `find_known` ask is stored under `len | KNOWN_ASK`, which no real
+    //   length reaches and which `lookup` never forms; the two never answer
+    //   each other. Hence also no `len <= 1` ask is tagged: those come from
+    //   `find`, never from this path.
+    // - Any change of `BUFFERS` (register, unregister, a copy made or taken
+    //   out by `in_place_let_go`) goes through `buffers()`, which bumps
+    //   `BUFFERS_CHANGED`; an entry made at another count is not returned
+    //   (`found` compares it, and re-reads it after a fence), and `remember`
+    //   is called under the map's read lock, which excludes writers, so the
+    //   count stored is the one the answer was found at.
+    let len_key = if quick && registered_len == 1 && len > 1 { len | KNOWN_ASK } else { len };
+    if quick && let Some(shadow) = found(address, len_key) {
+        if registered_len == 1 && len > 1 {
+            crate::drawcost::count(&crate::drawcost::FIND, true);
+        }
         return Some(shadow);
+    }
+    if quick && registered_len == 1 && len > 1 {
+        crate::drawcost::count(&crate::drawcost::FIND, false);
     }
     let end = address.checked_add(len.max(1))?;
     let registered_end = address.checked_add(registered_len.max(1))?;
@@ -5602,7 +5638,7 @@ fn lookup_with(
             Some((_, Entry { shadow: Some(shadow), .. })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    remember(address, len_key, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
                 }
                 return Some(shadow.clone());
             }

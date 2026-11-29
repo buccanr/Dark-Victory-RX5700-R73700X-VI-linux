@@ -171,6 +171,9 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// The raw pointer of what each slot of `kept` holds (0: nothing),
+    /// written only under that slot's lock (`VICTORY_KEEP_NOLOCK`).
+    kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -1717,6 +1720,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -2792,7 +2796,7 @@ impl HostHeap {
             } else {
                 self.clear_twin(index);
             }
-            self.keep(index, made.kept.clone());
+            self.keep_ref(index, made.kept.as_ref());
             Some(made.listed)
         })
     }
@@ -2850,16 +2854,39 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        use windows::core::Interface;
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
+        let nolock = crate::drawcost::keep_nolock();
+        let raw = resource.as_ref().map_or(0, |r| r.as_raw() as usize);
+        // `VICTORY_KEEP_NOLOCK`: the same again, seen without the lock.
+        // `kept_raw` is written under the slot's lock, to the pointer of the
+        // strong reference that goes into the slot, so a value equal to
+        // `raw` means the slot holds, at this moment or just before a
+        // racing writer replaced it, that very object: and it cannot have
+        // been freed and its address reused (ABA) while the slot's own
+        // reference lives. A racing writer of the same slot is ordered
+        // after this call, as if it had come later, which nothing could
+        // tell apart: slots are written by one recording thread at a time.
+        if nolock && self.kept_raw[index as usize].load(Acquire) == raw {
+            crate::drawcost::count(&crate::drawcost::KEEP, true);
+            return;
+        }
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to retire.
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+                if nolock {
+                    crate::drawcost::count(&crate::drawcost::KEEP, true);
+                }
                 return;
             }
+            if nolock {
+                crate::drawcost::count(&crate::drawcost::KEEP, false);
+            }
+            self.kept_raw[index as usize].store(raw, Release);
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
@@ -2867,6 +2894,22 @@ impl HostHeap {
         if let Some(old) = old {
             crate::host::retire_resource(old);
         }
+    }
+
+    /// As [`HostHeap::keep`], for a caller that holds the resource by
+    /// reference: with `VICTORY_KEEP_NOLOCK` the reference count is touched
+    /// (a clone) only when the slot changes.
+    fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        use windows::core::Interface;
+        if crate::drawcost::keep_nolock()
+            && let Some(raw) = self.kept_raw.get(index as usize)
+            && raw.load(std::sync::atomic::Ordering::Acquire) == resource.map_or(0, |r| r.as_raw() as usize)
+        {
+            // (Equal pointer: the slot's own reference keeps that object alive.)
+            crate::drawcost::count(&crate::drawcost::KEEP, true);
+            return;
+        }
+        self.keep(index, resource.cloned());
     }
 
     /// What slot `index` views.
@@ -2902,7 +2945,7 @@ impl HostHeap {
         self.put(index);
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -2945,7 +2988,7 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -3033,7 +3076,7 @@ impl HostHeap {
         self.twin_made(index, twin.is_some());
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        self.keep_ref(index, holds.then_some(buffer));
     }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:
