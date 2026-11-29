@@ -4,9 +4,11 @@
 //!
 //! - `VICTORY_FIND_QUICK_KNOWN=1`: `shadow::find_known` may use the
 //!   per-thread answer cache.
-//! - `VICTORY_KEEP_NOLOCK=1`: `HostHeap::keep` checks an atomic copy of the
-//!   slot's raw pointer before it takes the slot's lock, and hot callers
-//!   check before they clone the resource.
+//!   With it on, the line also counts every shadow lookup: quick-cache hits
+//!   and misses, and walks that never asked the cache.
+//! - (`VICTORY_KEEP_NOLOCK` was tried and removed: a check outside the slot's
+//!   lock can race a writer replacing the slot, and the open world hung the
+//!   GPU with it on; only ~20% of keeps were the same resource anyway.)
 //! - `VICTORY_TABLE_MEMO=1`: `State::tables` reuses what it derives from a
 //!   stage's used-resource list alone.
 
@@ -22,11 +24,6 @@ pub(crate) fn find_quick_known() -> bool {
     *ON.get_or_init(|| flag("VICTORY_FIND_QUICK_KNOWN"))
 }
 
-pub(crate) fn keep_nolock() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| flag("VICTORY_KEEP_NOLOCK"))
-}
-
 pub(crate) fn table_memo() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| flag("VICTORY_TABLE_MEMO"))
@@ -34,8 +31,10 @@ pub(crate) fn table_memo() -> bool {
 
 /// find_known quick cache: hits, misses.
 pub(crate) static FIND: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-/// keep: same pointer (no lock, or nothing to retire), changed.
-pub(crate) static KEEP: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Every shadow lookup: quick-cache hits, misses (counted when FIND_QUICK_KNOWN is on).
+pub(crate) static LOOKUP: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Shadow lookups that did not ask the quick cache.
+pub(crate) static UNQUICK: AtomicU64 = AtomicU64::new(0);
 /// tables: plan memo hits, misses.
 pub(crate) static TABLES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
@@ -51,10 +50,9 @@ pub(crate) fn log(frames: f64) {
     if find_quick_known() {
         let [h, m] = take(&FIND);
         parts.push(format!("find_known quick cache {h:.0} hits {m:.0} misses/frame"));
-    }
-    if keep_nolock() {
-        let [s, c] = take(&KEEP);
-        parts.push(format!("slot keep {s:.0} same {c:.0} changed/frame"));
+        let [lh, lm] = take(&LOOKUP);
+        let walks = UNQUICK.swap(0, Relaxed) as f64 / frames;
+        parts.push(format!("all shadow lookups: quick cache {lh:.0} hits {lm:.0} misses, {walks:.0} without it/frame"));
     }
     if table_memo() {
         let [h, m] = take(&TABLES);

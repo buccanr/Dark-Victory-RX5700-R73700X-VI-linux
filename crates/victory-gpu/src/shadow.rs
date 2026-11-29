@@ -5620,7 +5620,14 @@ fn lookup_with(
     //   is called under the map's read lock, which excludes writers, so the
     //   count stored is the one the answer was found at.
     let len_key = if quick && registered_len == 1 && len > 1 { len | KNOWN_ASK } else { len };
+    let counting = crate::drawcost::find_quick_known();
+    if counting && !quick {
+        crate::drawcost::UNQUICK.fetch_add(1, Ordering::Relaxed);
+    }
     if quick && let Some(shadow) = found(address, len_key) {
+        if counting {
+            crate::drawcost::count(&crate::drawcost::LOOKUP, true);
+        }
         if registered_len == 1 && len > 1 {
             crate::drawcost::count(&crate::drawcost::FIND, true);
         }
@@ -5628,6 +5635,9 @@ fn lookup_with(
     }
     if quick && registered_len == 1 && len > 1 {
         crate::drawcost::count(&crate::drawcost::FIND, false);
+    }
+    if quick && counting {
+        crate::drawcost::count(&crate::drawcost::LOOKUP, false);
     }
     let end = address.checked_add(len.max(1))?;
     let registered_end = address.checked_add(registered_len.max(1))?;
