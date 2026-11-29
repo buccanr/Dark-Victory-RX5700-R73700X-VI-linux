@@ -412,7 +412,11 @@ pub(crate) fn lock_waits(frames: f64) -> String {
         let [n, ns] = [0, 1].map(|i| WAITS[what][i].swap(0, std::sync::atomic::Ordering::Relaxed));
         format!("{:.0} {:.2} ms", n as f64 / frames, ns as f64 / 1e6 / frames)
     };
-    format!("ranges held {}, journal read {}, journal noted in {}, guards {}", of(0), of(1), of(2), of(3))
+    let [shared, exclusive] = [0, 1].map(|i| SHARED_PASSES[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    format!(
+        "ranges held {}, journal read {}, journal noted in {}, guards {} (VICTORY_GUARDS_SHARED={}: {shared:.0} refreshes without the write lock, {exclusive:.0} with it)",
+        of(0), of(1), of(2), of(3), u8::from(guards_shared())
+    )
 }
 
 /// The page ranges some thread is asking about: asking forgets what it
@@ -1354,7 +1358,16 @@ pub(crate) fn opened_for_writing(at: usize) {
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
 fn publish(pages: &[usize]) {
-    let g = guards();
+    // Shared is enough: a bit is set while the block is clean, and what
+    // clears `clean` takes the lock exclusively ([`guards_shared`]).
+    let (shared, exclusive);
+    let g: &Guards = if guards_shared() {
+        shared = guards_read();
+        &shared
+    } else {
+        exclusive = guards();
+        &exclusive
+    };
     for &page in pages {
         if g.clean.contains(page) || g.held.contains(page) {
             PUBLISHED.set(page);
@@ -1521,7 +1534,10 @@ fn guards_timed() -> std::sync::RwLockWriteGuard<'static, Guards> {
     let started = std::time::Instant::now();
     let g = guards();
     #[cfg(feature = "diagnostics")]
-    tally(7, started.elapsed().as_nanos() as u64);
+    {
+        tally(7, started.elapsed().as_nanos() as u64);
+        SHARED_PASSES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     g
 }
 
@@ -1744,12 +1760,45 @@ fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
 
 fn inspect_guards<T>(inspect: impl FnOnce(&Guards) -> T) -> T {
     static SHARED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*SHARED.get_or_init(|| std::env::var_os("VICTORY_PORT_GUARD").is_some_and(|value| value == "1")) {
+    if !(*SHARED.get_or_init(|| std::env::var_os("VICTORY_PORT_GUARD").is_some_and(|value| value == "1")) || guards_shared()) {
         return inspect(&guards_timed());
     }
-    let g = GUARDS.try_read().unwrap_or_else(|_| waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner())));
-    inspect(&g)
+    inspect(&guards_read())
 }
+
+/// The guards' lock held shared, the wait for it counted.
+fn guards_read() -> std::sync::RwLockReadGuard<'static, Guards> {
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    let g = GUARDS.try_read().unwrap_or_else(|_| waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner())));
+    #[cfg(feature = "diagnostics")]
+    tally(7, started.elapsed().as_nanos() as u64);
+    g
+}
+
+/// Whether what only looks at the guards (a refresh finding nothing to do,
+/// [`publish`], [`title_memory_written`] finding nothing guarded) holds the
+/// lock shared and leaves the write lock to what changes protections
+/// (`VICTORY_GUARDS_SHARED=1`).
+///
+/// Why that misses no write: every change of a block's state is made under
+/// the write lock, which excludes the shared holders, and a block is made
+/// writable only after it is out of `clean` ([`unguard`]: sets first, then
+/// the protection). A look under the shared lock therefore sees the state
+/// as it was between two such changes, exactly what the write lock would
+/// have shown; a title write that comes while it looks is no different from
+/// one that comes just after the exclusive look. A write can only happen
+/// after the block left `clean`, and the look that saw it there tells it
+/// written. Nothing is protected or opened under the shared lock.
+fn guards_shared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARDS_SHARED").is_some_and(|v| v == "1"))
+}
+
+/// Since the last lock line: refreshes of a range that found nothing to
+/// protect or open and took no write lock; guards' write locks taken.
+#[cfg(feature = "diagnostics")]
+static SHARED_PASSES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
 /// and the frame it last was: in pieces made when first needed and never let
@@ -1966,15 +2015,34 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
+    let shared = guards_shared();
     let unsure: Option<Vec<usize>> = inspect_guards(|g| {
         if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
             return None;
         }
-        Some(g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect())
+        let unsure: Vec<usize> = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
+        // No hole to ask about and every block clean or absent: the exclusive
+        // look below would find nothing written and change nothing, so this
+        // one, the same state, is the answer ([`guards_shared`]).
+        if shared
+            && unsure.is_empty()
+            && (first / 64..last.div_ceil(64)).all(|word| {
+                let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
+                !known & in_word(word * 64, first, last) == 0
+            })
+        {
+            return None;
+        }
+        Some(unsure)
     });
     let Some(unsure) = unsure else {
         #[cfg(feature = "diagnostics")]
-        tally(3, 1);
+        {
+            tally(3, 1);
+            if shared {
+                SHARED_PASSES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         return Some(Vec::new());
     };
     let mut came: Vec<(usize, bool)> = Vec::new();
@@ -2592,7 +2660,11 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
-    {
+    // Nothing guarded there: nothing to open, and one that is guarded after
+    // this look is as one guarded just after the exclusive look.
+    let unguarded = guards_shared()
+        && guards_read().protected.range(at / BLOCK..end.div_ceil(BLOCK)).next().is_none();
+    if !unguarded {
         let mut g = guards();
         let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
         if pages {
