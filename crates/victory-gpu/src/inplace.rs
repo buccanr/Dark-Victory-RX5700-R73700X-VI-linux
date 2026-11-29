@@ -530,6 +530,11 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
     out
 }
 
+/// The views we were told of, as `(start, end)` in address order.
+pub(crate) fn view_ranges() -> Vec<(usize, usize)> {
+    views().views.iter().map(|(&at, &(len, ..))| (at, at + len)).collect()
+}
+
 /// The address of the 64 KiB page shown at `page` in every title view that
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {

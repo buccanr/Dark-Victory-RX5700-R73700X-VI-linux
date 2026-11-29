@@ -324,18 +324,57 @@ impl State {
         }
     }
 
+    /// What a pass walks: the registered ranges that are known views
+    /// (`inplace`), touching ones joined. Registered memory that is not a
+    /// known view is dropped from the registry and not scanned: the address
+    /// may be another's (Wine's own write watch) by now.
     fn merged(&mut self) -> &[(usize, usize)] {
-        let registered = &self.registered;
-        self.merged.get_or_insert_with(|| {
-            let mut out: Vec<(usize, usize)> = Vec::new();
-            for (&s, &e) in registered {
-                match out.last_mut() {
-                    Some(last) if last.1 == s => last.1 = e,
-                    _ => out.push((s, e)),
+        if self.merged.is_none() {
+            self.merged_from(&crate::inplace::view_ranges());
+        }
+        self.merged.as_deref().unwrap_or_default()
+    }
+
+    fn merged_from(&mut self, views: &[(usize, usize)]) {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        let mut unknown: Vec<(usize, usize)> = Vec::new();
+        let mut j = 0;
+        for (&s, &e) in &self.registered {
+            while j < views.len() && views[j].1 <= s {
+                j += 1;
+            }
+            let mut at = s;
+            let mut k = j;
+            while at < e {
+                match views.get(k) {
+                    Some(&(vs, ve)) if vs < e => {
+                        if vs > at {
+                            unknown.push((at, vs.min(e)));
+                        }
+                        let (x, y) = (vs.max(at), ve.min(e));
+                        if x < y {
+                            match out.last_mut() {
+                                Some(last) if last.1 == x => last.1 = y,
+                                _ => out.push((x, y)),
+                            }
+                        }
+                        at = y.max(at);
+                        k += 1;
+                    }
+                    _ => {
+                        unknown.push((at, e));
+                        break;
+                    }
                 }
             }
-            out
-        })
+        }
+        if !unknown.is_empty() {
+            count(SKIPPED, unknown.len() as u64);
+            for (a, b) in unknown {
+                self.cut(a, b);
+            }
+        }
+        self.merged = Some(out);
     }
 
     fn event(&mut self, a: usize, b: usize, kind: &'static str) {
@@ -402,7 +441,8 @@ const PROBE_NS: usize = 21;
 const REREG: usize = 22;
 const DROP_BYTES: usize = 23;
 const GAPS: usize = 24;
-const N: usize = 25;
+const SKIPPED: usize = 25;
+const N: usize = 26;
 static COUNT: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 /// The same since the start.
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
@@ -498,9 +538,25 @@ pub(crate) fn unregister(at: usize, len: usize) {
 /// The title frees (or decommits) `[at, at + len)` (0: the allocation at `at`):
 /// no unregistration is told of that, `repair` finds what it did.
 pub(crate) fn freed(at: usize, len: usize) {
-    if on() {
-        state(|s| s.event(at, at.saturating_add(len.max(BLOCK)), "free"));
+    if !on() {
+        return;
     }
+    state(|s| {
+        // Out of the registry at once (no scan of an address that may be another's): len 0 is the allocation, here the registered run from `at`.
+        let mut end = at.saturating_add(len);
+        if len == 0 {
+            end = at;
+            for (&a, &b) in s.registered.range(at..) {
+                if a > end {
+                    break;
+                }
+                end = b;
+            }
+            end = end.max(at + BLOCK);
+        }
+        s.event(at, end, "free");
+        s.cut(at, end);
+    });
 }
 
 /// We write title memory `[at, at + len)`: what the scan finds there is ours.
@@ -958,7 +1014,7 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "VICTORY_VIEW_SCAN (shadow) per frame: {:.1} askings compared ({:.2} not views); blocks written in both {:.1}; guards only: {:.2} startup, {:.2} near a map/remap, {:.2} many views, {:.2} ours, {:.1} no proof, {:.2} MISSED, {:.2} raced; scan only: {:.2} ours, {:.2} late, {:.2} unexplained; \
          since start (guards only): {} startup, {} near map/remap, {} many views, {} ours, {} no proof, {} MISSED, {} raced; scan only: {} unexplained, {} dropped waiting; \
-         pass {:.2} ms x {:.2} a frame ({:.2} ms each), {:.0} calls on {:.1} threads each, {:.1} regions, {:.0} MB walked, {:.2} ms pre-scan WP-allowed a pass, {:.1} MB invalid a pass ({} ranges, {} MB re-registered, {} MB dropped since start), {} bytes lost to failed scans; \
+         pass {:.2} ms x {:.2} a frame ({:.2} ms each), {:.0} calls on {:.1} threads each, {:.1} regions, {:.0} MB walked, {:.2} ms pre-scan WP-allowed a pass, {:.1} MB invalid a pass ({} ranges, {} MB re-registered, {} MB dropped, {} skipped as not ours since start), {} bytes lost to failed scans; \
          registered {:.1} MB in {ranges} ranges ({merged} joined, {} in the unixlib), {reg_views} views in {reg_calls} batches {:.1} ms this period ({:.1} ms in all: ioctl register {:.1} ms in {}, write-protect {:.1} ms in {}; {} bytes refused), {unreg} unregistrations; {pending} pending, {owed} owed, {waiting} waiting",
         f(ASKS),
         f(GUARD_NONE),
@@ -994,6 +1050,7 @@ pub(crate) fn line(frames: f64) {
         t(GAPS),
         t(REREG) / 1_000_000,
         t(DROP_BYTES) / 1_000_000,
+        t(SKIPPED),
         LOST.load(Relaxed),
         REGISTERED.load(Relaxed) as f64 / 1e6,
         st.ranges,
@@ -1020,9 +1077,14 @@ mod tests {
         assert!(s.overlaps(0x1f000, 0x21000));
         assert!(!s.overlaps(0x20000, 0x30000));
         s.registered.insert(0x40000, 0x50000);
-        assert_eq!(s.merged(), [(0x10000, 0x20000), (0x30000, 0x50000)]);
+        s.merged_from(&[(0, 0x25000), (0x30000, 0x48000)]);
+        // 0x48000..0x50000 is no known view: dropped, and not scanned.
+        assert_eq!(s.merged.as_deref().unwrap(), [(0x10000, 0x20000), (0x30000, 0x48000)]);
+        assert!(!s.overlaps(0x48000, 0x50000));
+        s.registered.insert(0x48000, 0x50000);
+        s.merged = None;
         s.cut(0, usize::MAX);
         assert!(s.registered.is_empty());
-        assert!(s.merged().is_empty());
+        assert!(s.merged.is_none());
     }
 }
