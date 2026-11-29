@@ -54,14 +54,32 @@ pub fn run(
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = victory_loader::prepare(&original)?;
+    let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
 
-    let images = cfg.cache_subdir("images")?;
+    // A smaller output and scene (`output_scale`; off unless asked for): the
+    // patched image goes to a folder of its own, beside the stock one.
+    let images = match crate::output_scale::Ask::from_env()? {
+        Some(ask) => {
+            anyhow::ensure!(
+                matches!(console, Console::SeriesX),
+                "VICTORY_OUTPUT / VICTORY_RENDER_SCALE need the Series X profile"
+            );
+            crate::output_scale::prepare(&mut prepared, &ask)?;
+            let ((ow, oh), (sw, sh)) = (ask.output(), ask.scene());
+            if ask.output.is_some() {
+                // SAFETY: nothing else runs yet; the display mode list reads it later.
+                unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", format!("{ow}x{oh}")) };
+            }
+            println!("display        {ow}x{oh} output, scene {sw}x{sh} (scale {:.3}; VICTORY_OUTPUT / VICTORY_RENDER_SCALE)", ask.scale());
+            cfg.cache_subdir(&ask.folder())?
+        }
+        None => cfg.cache_subdir("images")?,
+    };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
