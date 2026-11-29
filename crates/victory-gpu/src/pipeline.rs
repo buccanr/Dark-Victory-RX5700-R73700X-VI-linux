@@ -66,6 +66,10 @@ pub(crate) struct Shader {
     pub(crate) ambient: Option<crate::ambient::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// A mesh program as compute and a vertex puller, for hosts without
+    /// mesh shaders ([`Shader::expanded_mesh`]).
+    #[cfg(windows)]
+    expanded_mesh: OnceLock<Result<victory_shader::emit::MeshExpansion, String>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -160,6 +164,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                expanded_mesh: OnceLock::new(),
             })
         })
         .clone()
@@ -232,6 +238,27 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// The mesh expansion of a mesh program, made on first use.
+    pub(crate) fn expanded_mesh(&self) -> Result<&victory_shader::emit::MeshExpansion, &str> {
+        self.expanded_mesh
+            .get_or_init(|| {
+                let done = victory_shader::emit::translate_mesh_expansion(&self.container).map_err(|e| e.to_string());
+                if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE")
+                    && let Ok(m) = &done
+                {
+                    let dir = std::path::PathBuf::from(dir);
+                    let _ = std::fs::write(dir.join(format!("{}.expand-cs.dxil", self.hash)), &m.compute.dxil);
+                    let _ = std::fs::write(dir.join(format!("{}.expand-vs.dxil", self.hash)), &m.vertex.dxil);
+                }
+                if let Err(e) = &done {
+                    tracing::warn!(hash = %self.hash, error = %e, "mesh program does not expand; its draws are dropped");
+                }
+                done
+            })
+            .as_ref()
+            .map_err(String::as_str)
+    }
+
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};

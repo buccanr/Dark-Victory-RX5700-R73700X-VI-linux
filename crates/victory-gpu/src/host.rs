@@ -10042,6 +10042,15 @@ impl Meter {
         tracing::info!(
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
         );
+        {
+            let [direct, indirect, groups, too_big] = crate::mesh_expansion::take_counts().map(|n| n as f64 / frames);
+            if direct + indirect + too_big > 0.0 {
+                tracing::info!(
+                    "expanded mesh draws per frame (no host mesh shaders): {direct:.0} direct, {indirect:.0} indirect, \
+                     {groups:.0} direct groups, {too_big:.1} dropped for want of room (VICTORY_MESH_EXPANSION_MB)"
+                );
+            }
+        }
         crate::shadow::exact_line(frames);
         #[cfg(feature = "diagnostics")]
         crate::resource::scene_dimension_line();

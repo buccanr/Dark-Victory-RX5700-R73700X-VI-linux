@@ -447,6 +447,9 @@ pub(crate) struct State {
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
+    /// The scratch buffer of this list's expanded mesh draws
+    /// (`crate::mesh_expansion`).
+    mesh_slot: Option<crate::mesh_expansion::Slot>,
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
@@ -1679,11 +1682,19 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_from(list, p, compute, compute)
+    }
+
+    /// [`Self::bind`] with the title's state read from its compute side
+    /// (`title_compute`) or its graphics side, apart from the host side the
+    /// pipeline binds to (`compute`): a mesh expansion runs the title's
+    /// mesh draw state as a host compute pass.
+    fn bind_from(&mut self, list: &HostList, p: &HostPipeline, compute: bool, title_compute: bool) -> bool {
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
-        self.early_textures(list, p, compute);
+        self.early_textures(list, p, title_compute);
         if crate::host::walls_trace() {
-            self.walls_census(p, compute);
+            self.walls_census(p, title_compute);
         }
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
@@ -1718,7 +1729,7 @@ impl State {
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
-        let tested = if !compute && self.depth_state == DEPTH_READ {
+        let tested = if !title_compute && self.depth_state == DEPTH_READ {
             self.depth
         } else {
             0
@@ -1753,7 +1764,7 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.used, &t.host.root_indexed_views, bindings, compute);
+            let made = self.tables(list, &t.used, &t.host.root_indexed_views, bindings, title_compute);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -1776,7 +1787,7 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, t, compute, use_) else {
+                let Some(ready) = self.memory_ready(list, t, title_compute, use_) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -1798,7 +1809,7 @@ impl State {
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                            self.host_word(title_compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
                     let fresh = made
@@ -1806,7 +1817,7 @@ impl State {
                         .find(|m| m.0 == u.slot && u.root == RootType::Table);
                     values[u.index as usize] = match fresh {
                         Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
+                        None => self.user_value(title_compute, u.slot, u.root, u.dword),
                     };
                 }
                 #[cfg(feature = "diagnostics")]
@@ -1839,7 +1850,7 @@ impl State {
                         continue;
                     }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
-                    let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
+                    let Some(&Root::View(address)) = self.roots_ref(title_compute).get(usize::from(slot))
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
@@ -1865,7 +1876,7 @@ impl State {
                     };
                     if biased {
                         gpu -= u64::from(self.host_word(
-                            compute,
+                            title_compute,
                             victory_shader::emit::USER_VIEW_BIAS,
                             slot,
                             0,
@@ -1885,7 +1896,7 @@ impl State {
                     }
                     continue;
                 }
-                let address = match self.roots_ref(compute).get(usize::from(slot)) {
+                let address = match self.roots_ref(title_compute).get(usize::from(slot)) {
                     Some(&Root::View(address)) => Some(address),
                     _ => {
                         once!(slot, "a shader writes through a root view the title did not set");
@@ -3247,6 +3258,18 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && let Some(m) = &p.mesh_draw
+        {
+            if mesh_test() != 1 && mesh_kept(self.pipeline) && self.draw_expanded(list, p, m, Ok(x)) {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                dropped(self.pipeline);
+            }
+            return;
+        }
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
@@ -3278,6 +3301,107 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// A mesh draw of a pipeline expanded for a host without mesh shaders
+    /// (`crate::mesh_expansion`): of `Ok(groups)`, or `Err(address)` of the
+    /// title's one indirect record. The expansion pass is bound with the
+    /// title's graphics bindings (those of the mesh stage), the draw with
+    /// the pixel stage's. False if nothing was drawn.
+    fn draw_expanded(
+        &mut self,
+        list: &HostList,
+        p: &crate::pipeline::host::HostPipeline,
+        m: &crate::pipeline::host::MeshDraw,
+        work: Result<u32, u64>,
+    ) -> bool {
+        use crate::mesh_expansion as me;
+        let mut slot = self.mesh_slot.take();
+        let ran = (|| {
+            let slot = me::slot(list, &mut slot)?;
+            if let Ok(groups) = work {
+                if groups == 0 {
+                    return Some(());
+                }
+                if u64::from(groups) * u64::from(m.group_bytes) > slot.scratch.bytes {
+                    me::TOO_BIG.fetch_add(1, Ordering::Relaxed);
+                    once!(groups, "an expanded mesh draw needs more room than its scratch buffer has: dropped (raise VICTORY_MESH_EXPANSION_MB)");
+                    return None;
+                }
+            }
+            let (dispatch, draw) = match work {
+                Ok(_) => (None, None),
+                Err(_) => (Some(host_signature(2, 12)?), Some(host_signature(0, 16)?)),
+            };
+            if let Err(source) = work {
+                if !slot.indirect_args(list, source, m.group_bytes, m.group_vertices) {
+                    return None;
+                }
+                // Our pass bound its own compute pipeline.
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+                self.host_args[1].clear();
+            }
+            slot.for_writes(list);
+            if !self.bind_from(list, &m.expansion, true, false) {
+                return None;
+            }
+            // SAFETY: a live buffer the list keeps.
+            let records = unsafe { slot.scratch.records.GetGPUVirtualAddress() };
+            self.root_uav_view(list, true, m.uav, records);
+            let l = &list.list;
+            // SAFETY: an open list with the expansion pass bound; the
+            // records hold the groups (checked above, or by our pass).
+            unsafe {
+                match (work, &dispatch) {
+                    (Ok(groups), _) => l.Dispatch(groups, 1, 1),
+                    (Err(_), Some(sig)) => l.ExecuteIndirect(sig, 1, &slot.scratch.args, 0, None::<&ID3D12Resource>, 0),
+                    _ => unreachable!(),
+                }
+            }
+            slot.for_reads(list);
+            if !self.prepare_for(list, false, true) {
+                return None;
+            }
+            self.root_view(list, false, m.srv, records, true);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("expanded mesh {work:?}"), false));
+            self.mesh_scissor(list, true);
+            // SAFETY: an open list with the draw bound and the records readable.
+            unsafe {
+                l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                match (work, &draw) {
+                    (Ok(groups), _) => l.DrawInstanced(m.group_vertices, groups, 0, 0),
+                    (Err(_), Some(sig)) => l.ExecuteIndirect(sig, 1, &slot.scratch.args, 16, None::<&ID3D12Resource>, 0),
+                    _ => unreachable!(),
+                }
+            }
+            if self.topology_set {
+                self.set_topology(list, self.topology);
+            }
+            self.mesh_scissor(list, false);
+            match work {
+                Ok(groups) => {
+                    me::DIRECT.fetch_add(1, Ordering::Relaxed);
+                    me::GROUPS.fetch_add(u64::from(groups), Ordering::Relaxed);
+                }
+                Err(_) => {
+                    me::INDIRECT.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| tracing::info!(pipeline = %p.name, ?work, "first expanded mesh draw"));
+            }
+            Some(())
+        })()
+        .is_some();
+        self.mesh_slot = slot;
+        if ran {
+            self.drew(Some(p));
+        }
+        ran
     }
 
     /// The walls trace (`crate::host::walls_trace`): one log line per
@@ -4024,6 +4148,28 @@ impl State {
             },
             None => None,
         };
+        if kind == MESH
+            && let Some(m) = &p.mesh_draw
+        {
+            if mesh_test() == 1 || !mesh_kept(self.pipeline) {
+                why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
+                return false;
+            }
+            if max != 1 || counter.is_some() || stride < 12 || !args.offset(arguments).is_multiple_of(4) {
+                why("expanded mesh: only one 4-byte aligned record without a count runs");
+                return false;
+            }
+            args.refresh(list, arguments, len);
+            list.keep(&args.buffer);
+            // SAFETY: a live buffer kept by this recording.
+            let source = unsafe { args.buffer.GetGPUVirtualAddress() } + args.offset(arguments);
+            if !self.draw_expanded(list, p, m, Err(source)) {
+                why("expanded mesh draw not recorded");
+                return false;
+            }
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()
