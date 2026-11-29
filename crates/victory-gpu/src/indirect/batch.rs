@@ -36,7 +36,8 @@ ByteAddressBuffer src1 : register(t1);
 ByteAddressBuffer src2 : register(t2);
 ByteAddressBuffer src3 : register(t3);
 // The count, 12 bytes of nothing, then per job: source (bits 0-1), kind
-// (4-7), words (8-11) and the executions that read it (16-31); the
+// (4-7), words (8-11), bit 12 (draws run one instance at most) and the
+// executions that read it (16-31); the
 // record's offset in the source; its place in the scratch buffer; nothing.
 ByteAddressBuffer jobs : register(t4);
 RWByteAddressBuffer dst_args : register(u0);
@@ -82,6 +83,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 record[1] = 0;
             }
             record[1] = min(record[1], (1u << 26) / max(record[0], 1u));
+            if ((job.x & 4096u) != 0) {
+                record[1] = min(record[1], 1u);
+            }
             cost = record[0] * record[1];
         } else if (kind == 2) {
             uint3 g = uint3(record[0], record[1], record[2]);
@@ -184,6 +188,9 @@ pub(crate) fn words(kind: u32) -> Option<u32> {
     super::min_stride(kind).map(|bytes| bytes / 4)
 }
 
+/// A job's bit for draws that run one instance at most.
+const ONE: u32 = 1 << 12;
+
 /// A job's first word.
 pub(crate) fn job(source: u32, kind: u32, times: u32) -> u32 {
     source | (kind << 4) | (words(kind).unwrap_or(0) << 8) | (times << 16)
@@ -202,8 +209,8 @@ pub(crate) struct Table {
     sources: [u64; SOURCES],
     /// How many executions each job is charged for so far.
     times: Vec<u32>,
-    /// The job of a record (source, offset, kind).
-    known: std::collections::HashMap<(u32, u32, u32), u32>,
+    /// The job of a record (source, offset, kind, one instance).
+    known: std::collections::HashMap<(u32, u32, u32, bool), u32>,
 }
 
 impl Table {
@@ -223,11 +230,19 @@ impl Table {
     /// of the host copy `id`, once the pass has run: a job of it is added if
     /// there is none. `None` if the pass cannot read that copy or has no
     /// room for another job.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
+        self.place_one(id, offset, kind, false)
+    }
+
+    /// [`Table::place`]; with `one` the record's draws run one instance at
+    /// most, which makes it a record of its own.
+    pub(crate) fn place_one(&mut self, id: u64, offset: u64, kind: u32, one: bool) -> Option<u64> {
+        let flag = if one { ONE } else { 0 };
         let source = self.sources.iter().position(|&s| s == id)? as u32;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
-        let key = (source, offset, kind);
+        let key = (source, offset, kind, one);
         let table = self.at as *mut u32;
         let place = |i: u32| u64::from(self.base + i * SLOT);
         if let Some(&i) = self.known.get(&key)
@@ -235,7 +250,7 @@ impl Table {
         {
             self.times[i as usize] += 1;
             // SAFETY: the job's own word of the table ([`Table::new`]).
-            unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, self.times[i as usize])) };
+            unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, self.times[i as usize]) | flag) };
             return Some(place(i));
         }
         let i = self.times.len() as u32;
@@ -247,7 +262,7 @@ impl Table {
         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
         unsafe {
             let to = table.add(4 + 4 * i as usize);
-            to.write_volatile(job(source, kind, 1));
+            to.write_volatile(job(source, kind, 1) | flag);
             to.add(1).write_volatile(offset);
             to.add(2).write_volatile(self.base + i * SLOT);
             to.add(3).write_volatile(0);

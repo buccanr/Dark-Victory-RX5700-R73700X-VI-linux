@@ -927,24 +927,27 @@ extern "system" fn present(
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
-        let (drawn, dispatched) = {
+        let (drawn, dispatched, one_instance) = {
             static DRAWN: AtomicU64 = AtomicU64::new(0);
             static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+            static ONE: AtomicU64 = AtomicU64::new(0);
             let since = |last: &AtomicU64, now: u64| now - last.swap(now, Ordering::Relaxed);
             (
                 since(&DRAWN, crate::draw::drawn()),
                 since(&DISPATCHED, crate::draw::dispatched()),
+                since(&ONE, crate::draw::one_instance()),
             )
         };
         #[cfg(not(windows))]
-        let (drawn, dispatched) = (0, 0);
+        let (drawn, dispatched, one_instance) = (0, 0, 0);
         tracing::info!(
             frame,
             draws,
             drawn,
             dispatches,
             dispatched,
-            "frame presented (since the last line: draws and dispatches, and those run on the host)"
+            one_instance,
+            "frame presented (since the last line: draws and dispatches, those run on the host, and indirect draws held to one instance: VICTORY_INSTANCE_BLIND=0 to leave them)"
         );
         #[cfg(windows)]
         if frame >= 256 {

@@ -961,6 +961,16 @@ fn vertex_output_interpolation(
     Ok(())
 }
 
+/// Whether a vertex shader (host DXIL) reads the instance ID. True when
+/// its inputs cannot be read.
+pub fn reads_instance(dxil: &[u8]) -> bool {
+    let Ok(c) = Container::parse(dxil) else {
+        return true;
+    };
+    // No input signature part: no inputs.
+    c.part(FourCC::ISG1).is_some_and(|p| signature(p.data).map_or(true, |r| r.iter().any(|e| e.kind == 2)))
+}
+
 /// The rows of an `ISG1`/`OSG1` part.
 fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     use crate::dxbc::u32_at;

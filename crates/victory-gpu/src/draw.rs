@@ -290,6 +290,8 @@ fn table_access(kind: ResourceType, bindings: Option<&[BufferBinding]>, slot: u8
 struct Window {
     copy: u64,
     kind: u32,
+    /// Clamped to one instance ([`instance_blind`]).
+    one: bool,
     stride: u32,
     /// How far apart the records are in the copy, and in the scratch
     /// buffer: what the title walks them by ([`windows`]).
@@ -572,6 +574,33 @@ fn mesh_kept(pipeline: usize) -> bool {
         return true;
     }
     last.as_bytes().contains(&hash[15]) && (before.is_empty() || before.as_bytes().contains(&hash[14]))
+}
+
+/// Indirect draws recorded with one instance at most ([`instance_blind`])
+/// since the last frame line.
+static ONE_INSTANCE: AtomicU64 = AtomicU64::new(0);
+
+/// Indirect draws recorded with one instance at most so far.
+pub(crate) fn one_instance() -> u64 {
+    ONE_INSTANCE.load(Ordering::Relaxed)
+}
+
+/// Whether the draws of `p` run one instance at most: its vertex shader
+/// does not read the instance ID, no vertex input steps by instance, and
+/// nothing in it stores, so more instances only repeat the same work (a
+/// title's screen-tile pass with a stale instance count ran for over ten
+/// seconds). `VICTORY_INSTANCE_BLIND=0`: as asked, as before.
+fn instance_blind(p: &HostPipeline) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INSTANCE_BLIND").is_none_or(|v| v != "0"))
+        && !p.compute
+        && !p.mesh
+        && !p.inputs.iter().any(|e| e.per_instance)
+        && p.stages.iter().filter(|s| s.shader.stage == "vertex").all(|s| {
+            let t = s.translated();
+            !t.reads_instance && !t.stores
+        })
+        && p.stages.iter().any(|s| s.shader.stage == "vertex")
 }
 
 /// Draws recorded on the host GPU since the last frame line.
@@ -4042,6 +4071,7 @@ impl State {
         args: &std::sync::Arc<crate::shadow::Shadow>,
         arguments: u64,
         kind: u32,
+        one: bool,
     ) -> Option<(ID3D12Resource, u64)> {
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
@@ -4055,7 +4085,7 @@ impl State {
         }
         let (id, offset) = (args.id(), args.offset(arguments));
         if let Some(b) = &mut self.batch
-            && let Some(at) = b.table.place(id, offset, kind)
+            && let Some(at) = b.table.place_one(id, offset, kind, one)
         {
             return Some((b.scratch.clone(), at));
         }
@@ -4063,7 +4093,7 @@ impl State {
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        let at = table.place(id, offset, kind)?;
+        let at = table.place_one(id, offset, kind, one)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
         Some((scratch, at))
     }
@@ -4211,10 +4241,15 @@ impl State {
                 return true;
             }
         }
+        // Draws of a vertex shader that ignores the instance run one at most.
+        let one = matches!(kind, DRAW | INDEXED) && instance_blind(p);
+        if one {
+            ONE_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
-            self.batched(list, &args, arguments, kind)
+            self.batched(list, &args, arguments, kind, one)
         } else {
             None
         };
@@ -4237,7 +4272,7 @@ impl State {
         if !windowed || list.first_use(WINDOW_USE) {
             self.window = None;
         }
-        let same = |w: &Window| w.copy == args.id() && w.kind == kind && w.stride == stride;
+        let same = |w: &Window| w.copy == args.id() && w.kind == kind && w.one == one && w.stride == stride;
         let hit = self
             .window
             .as_ref()
@@ -4279,9 +4314,9 @@ impl State {
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
                 let bounded = if windowed && records > 1 {
-                    crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
+                    crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records), one)
                 } else {
-                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records), one)
                 };
                 let Some(bounded) = bounded else {
                     self.window = None;
@@ -4293,6 +4328,7 @@ impl State {
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
+                    one,
                     stride,
                     step,
                     base: offset,
