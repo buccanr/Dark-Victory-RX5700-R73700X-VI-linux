@@ -4306,36 +4306,114 @@ fn value_classify(wait: &crate::list::ValueWait) -> (String, usize) {
 /// [`late_met`] without a wait for the card; `None`: it has to be waited for.
 pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
     let (address, bytes) = wait.place();
-    {
-        let line = line();
-        if line.line.is_empty() && line.in_hand.is_empty() {
-            return Some(false);
+    let line = line();
+    if line.line.is_empty() && line.in_hand.is_empty() {
+        return Some(false);
+    }
+    let written = touches(&line.written, address, address + bytes);
+    // Whether anything but exact bottom-of-pipe values overlaps.
+    let mut odd = false;
+    // (With the relay: first the writes of flights being landed.)
+    let writes = line.in_hand.iter().map(|(at, what, n)| (at, what, n)).chain(line.line.iter().filter_map(|item| match item {
+        Late::Write(at, what, n) => Some((at, what, n)),
+        _ => None,
+    }));
+    for (at, what, n) in writes {
+        if *at >= address + bytes || address >= *at + *n {
+            continue;
         }
-        let mut unsure = touches(&line.written, address, address + bytes);
-        // (With the relay: first the writes of flights being landed.)
-        let writes = line.in_hand.iter().map(|(at, what, n)| (at, what, n)).chain(line.line.iter().filter_map(|item| match item {
-            Late::Write(at, what, n) => Some((at, what, n)),
-            _ => None,
-        }));
-        for (at, what, n) in writes {
-            if *at >= address + bytes || address >= *at + *n {
-                continue;
-            }
-            match what {
-                crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
-                    if wait.holds_for(*v) {
-                        LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
-                        return Some(true);
-                    }
+        match what {
+            crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
+                if wait.holds_for(*v) {
+                    LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
+                    return Some(true);
                 }
-                _ => unsure = true,
             }
-        }
-        if !unsure {
-            return Some(false);
+            _ => odd = true,
         }
     }
+    if !written && !odd {
+        return Some(false);
+    }
+    // Only a later submission can meet it: every overlap is an exact value
+    // that does not (`written` holds those writes' own ranges).
+    if !odd && value_hold() && matches!(wait.describe().1, 3 | 5 | 7) && only_writes(&line, address, address + bytes) && !wait.holds() {
+        value_held(wait);
+        return Some(false);
+    }
     None
+}
+
+/// Whether the joined written ranges touching `[from, to)` are covered by
+/// the bottom-of-pipe writes in the air, and no flight declares a range there.
+fn only_writes(line: &Line, from: usize, to: usize) -> bool {
+    let hit = |r: &(usize, usize)| r.0 < to && from < r.1;
+    let declared = line.line.iter().any(|item| match item {
+        Late::Run(f) => f.back.iter().any(|(_, r)| r.iter().any(hit)) || f.texture_back_ranges.iter().any(hit),
+        _ => false,
+    });
+    if declared {
+        return false;
+    }
+    let mut spans: Vec<(usize, usize)> = line
+        .in_hand
+        .iter()
+        .map(|(at, _, n)| (*at, at.saturating_add(*n)))
+        .chain(line.line.iter().filter_map(|i| match i {
+            Late::Write(at, _, n) => Some((*at, at.saturating_add(*n))),
+            _ => None,
+        }))
+        .collect();
+    spans.sort_unstable();
+    line.written.iter().filter(|r| hit(r)).all(|&(s, e)| {
+        let mut cursor = s;
+        for r in spans.iter().filter(|r| r.1 > s && r.0 < e) {
+            if r.0 > cursor {
+                break;
+            }
+            cursor = cursor.max(r.1);
+        }
+        cursor >= e
+    })
+}
+
+/// `VICTORY_VALUE_HOLD=0` (on by default): a wait that nothing in the air
+/// can meet (`>=`, `>`, `==` against exact bottom-of-pipe values that do
+/// not meet it) keeps its part held, as with nothing in flight, instead of
+/// settling for it; a later submission or landing meets it.
+fn value_hold() -> bool {
+    crate::toggled!("VICTORY_VALUE_HOLD")
+}
+
+/// Holds taken by that rule, released, microseconds held.
+static VALUE_HOLDS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static HELD_SINCE: std::sync::Mutex<Vec<(u64, u64, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+
+/// A hold by the rule is taken (counted once per wait).
+fn value_held(wait: &crate::list::ValueWait) {
+    let (address, _, reference, _) = wait.describe();
+    let mut held = HELD_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    if !held.iter().any(|h| h.0 == address && h.1 == reference) {
+        if held.len() >= 64 {
+            held.remove(0);
+        }
+        held.push((address, reference, std::time::Instant::now()));
+        VALUE_HOLDS[0].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `wait` is met: if the rule held it, that ends.
+pub(crate) fn value_released(wait: &crate::list::ValueWait) {
+    let mut held = HELD_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    if held.is_empty() {
+        return;
+    }
+    let (address, _, reference, _) = wait.describe();
+    if let Some(i) = held.iter().position(|h| h.0 == address && h.1 == reference) {
+        let (.., since) = held.remove(i);
+        VALUE_HOLDS[1].fetch_add(1, Ordering::Relaxed);
+        VALUE_HOLDS[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
 }
 
 /// Settles the flights in the air, if any ([`Host::settle`]), for reason
@@ -4791,6 +4869,13 @@ fn late_line(frames: f64) {
         );
     }
     {
+        let h: Vec<f64> = VALUE_HOLDS.iter().map(|v| v.swap(0, Ordering::Relaxed) as f64).collect();
+        if h[0] > 0.0 || h[1] > 0.0 {
+            tracing::info!(
+                "waits for a memory value held by VICTORY_VALUE_HOLD per frame: {:.2} taken, {:.2} released after {:.2} ms each",
+                h[0] / frames, h[1] / frames, if h[1] > 0.0 { h[2] / h[1] / 1000.0 } else { 0.0 }
+            );
+        }
         let v: Vec<f64> = VALUE_SETTLES.iter().map(|v| v.swap(0, Ordering::Relaxed) as f64).collect();
         if v[0] > 0.0 {
             tracing::info!(
