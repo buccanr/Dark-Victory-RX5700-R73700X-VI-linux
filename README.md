@@ -6,7 +6,8 @@ for an AMD Radeon RX 5700 (RDNA1, 8 GB) and a Ryzen 7 3700X.**
 VIctory is a compatibility layer that runs an Xbox Series title from files the
 user supplies. Dark VIctory tunes it for mid-range AMD cards on Windows. This
 fork runs it on Linux through Proton and targets a card the upstream work does
-not cover: RDNA1 has **no mesh shaders** and no hardware ray tracing.
+not cover: RDNA1 has **no mesh shaders**, **no shader barycentrics** and no
+hardware ray tracing.
 
 **This repository contains no game files, code, or assets.** You need your own
 copy of the game. This project is not affiliated with or endorsed by the game's
@@ -15,34 +16,79 @@ developer or publisher.
 ## Goal
 
 Render the whole scene on the RX 5700 within its **8 GB of VRAM**, with up to
-**24 GB of system RAM** in use.
+**24 GB of system RAM** in use, and then make it fast enough to play.
 
-The title draws much of its world geometry (the ground first of all) with mesh
-shaders. RDNA1 has none, so those draws and their indirect dispatches are dropped
-today and the ground is missing. Restoring them means running each mesh program
-as a compute pass that writes its triangles to a buffer and drawing them with an
-ordinary vertex shader, in a fixed amount of VRAM.
-
-## Status (November 2026)
+## Status (29 November 2026)
 
 | | |
 |---|---|
-| Boot, menus, intro | Runs under Proton Experimental |
-| Frame rate | 1.5–2.3 FPS in the intro (Series X profile, 1080p) |
-| Mesh-shader geometry | **Missing**: those pipelines are refused on RDNA1 |
+| Boot, menus, intro, prologue world | Runs under Proton Experimental, no crash in tested runs |
+| Frame rate | **7–10 FPS** in the prologue world (Series X profile, 1440p output, scene at 2/3 scale) |
+| Mesh-shader geometry | **Drawn** through mesh expansion (ground, buildings) |
+| Faces, some characters' skin | Still missing: 252 pixel shaders read per-vertex attributes, which needs host barycentrics |
+| VRAM | ~7–7.3 GB of 7.8 GB; some textures stay missing under the caps |
 | Ray tracing, FSR 4, frame generation | Off (not supported on RDNA1) |
 
-Mesh-shader emulation work:
+Branches: `main` holds the rendering work (mesh expansion, barycentric
+fallback, output scale). `cpu-work` adds CPU-side measurements and
+experiments, all off by default unless noted.
 
-- A first attempt in this fork (compute pass + vertex pull, scratch buffers per
-  command list) was dropped: VRAM grew to about 17 GB against the 8 GB budget.
-- Now under evaluation: the portable mesh expansion of
-  [ITzNomadic/VIctory](https://github.com/ITzNomadic/VIctory) (from
-  [DanShag/deVIant](https://github.com/DanShag/deVIant)). It uses one fixed
-  128 MiB expansion buffer shared by all command lists, places indirect work in
-  it on the GPU and draws many mesh draws behind one barrier pair. Under Proton
-  its pipeline workers currently die from runaway recursion; that is being
-  traced before any of it is ported here.
+## Rendering work on RDNA1 (`main`)
+
+- **Mesh expansion** (after [ITzNomadic/VIctory](https://github.com/ITzNomadic/VIctory)
+  and [DanShag/deVIant](https://github.com/DanShag/deVIant)): each mesh program
+  runs as a compute pass into one fixed expansion buffer
+  (`VICTORY_MESH_EXPANSION_MB`, 64 here), then an ordinary instanced draw.
+  `VICTORY_MESH_BATCH=1` gives each expanded draw its own records (+1 FPS).
+- **Instance-blind indirect draws** draw one instance
+  (`VICTORY_INSTANCE_BLIND`, `VICTORY_ONE_INSTANCE`). The title's screen-tile pass
+  `24abbd85477b8da6` still hangs the RX 5700 and is skipped with
+  `VICTORY_SKIP_PIPELINES`.
+- **Barycentrics without host support** (after cyberclanker/victory-rhi 30438d1):
+  detected from D3D12 options; pixel shaders read passed barycentrics written by
+  the expansion's vertex shader or a generated geometry shader
+  (`VICTORY_PASSED_BARY`). Shaders that read other corners' attributes
+  (`attributeAtVertex`) are still refused (`VICTORY_BARY_FLAT=1` approximates
+  them flat).
+- **Output and scene scale** (`VICTORY_OUTPUT=1440p`, `VICTORY_RENDER_SCALE=0.6667`):
+  the Series X 4K pass is skipped. `1080p` output crashes the title at start.
+- VRAM caps that keep the card under its budget: `VICTORY_TEXTURE_ROOM_PERCENT=78`,
+  `VICTORY_TEXTURE_BUDGET_MB=1700`, `VICTORY_MEMORY_CARD_MB=512`,
+  `VICTORY_CARD_BUFFERS_MB=768`.
+
+## CPU-side findings (`cpu-work`)
+
+The GPU is only 60–90% busy: the frame is bound by the thread that prepares
+submissions and by its waits. Measured with `VICTORY_PHASES=1` (exclusive
+wall-clock phases of the submitting thread; all phases add up to the frame):
+
+- One GPU-side "wait for a memory value" per frame used to drain every flight
+  (~53 ms of ~110). The title waits on a 64-bit counter that only a later
+  submission writes. `VICTORY_VALUE_HOLD` holds such a list instead of draining
+  (works, but no FPS gain and a brief lighting glitch: off in the reference
+  profile).
+- What remains is spread out: snapshots of GPU-written buffers (~11 ms),
+  write-tracking bookkeeping (~11 ms), card planning (~11 ms), heap waits,
+  pool joins, kernel write-watch asks (~5 ms).
+- `VICTORY_FETCH_STAT=1`: of ~30–37 MB landed back per frame, half is re-read
+  at once by the refresh (an echo); `VICTORY_LAND_ECHO=1` suppresses its
+  re-send (on in the reference profile).
+- `VICTORY_CARD_BUFFERS_MB=768` (was 512) moved more big compares onto the card:
+  8–10 FPS instead of ~8.
+- Tried without gain: `VICTORY_KEEP_SNAPSHOTS`, `VICTORY_WIDE_THREADS=6`,
+  `VICTORY_RANGE_PROOFS`, `VICTORY_GUARDS_SHARED`, `VICTORY_GUARDS_SPLIT` (the
+  guard lock is not the critical path), `VICTORY_CARD_AWAKE` (inflates GPU load
+  to 99% without FPS change).
+- **View scan prototype** (`native/victory_uffd/`, `VICTORY_VIEW_SCAN=1`, shadow
+  mode only): a Wine unixlib that tracks writes to section views with Linux
+  userfaultfd async write-protect and `PAGEMAP_SCAN`, instead of read-only guards
+  and an exception handler. It loads under Proton and a standalone Proton test
+  (`native/victory_uffd/test/`) shows every write is seen, but in the game the
+  shadow comparison still disagrees with the guards. Parked.
+- Research notes behind these choices are kept outside the repository.
+
+Next: compare GPU-written buffers on the GPU instead of the CPU, then GPU-side
+costs and the title's rendering settings.
 
 ## Reference machine
 
@@ -51,9 +97,9 @@ Mesh-shader emulation work:
 | OS | Fedora Linux 44, kernel 7.3 |
 | Runtime | Proton Experimental with the patched wineserver below |
 | CPU | AMD Ryzen 7 3700X, 16 logical processors |
-| GPU | AMD Radeon RX 5700, 8 GB, RDNA1 (RADV) |
+| GPU | AMD Radeon RX 5700, 8 GB, RDNA1 (RADV), Resizable BAR on |
 | RAM | 32 GB (up to 24 GB for the game) |
-| Output | 1920×1080 |
+| Output | 2560×1440 |
 | Console profile | Xbox Series X (Series S gives a black picture: the title loads its own Xbox upscaler) |
 
 ## Linux changes
@@ -68,7 +114,8 @@ Mesh-shader emulation work:
 - **`VICTORY_INPLACE=0`**, not Dark VIctory's 2: on Linux each host-memory import
   is a userptr buffer the amdgpu driver re-checks at every submission (66% of CPU
   in `amdgpu_hmm_range_get_pages`). 0 took the intro from 0.3–0.7 to 1.1–1.5 FPS.
-- **Series X profile and 1080p display mode**, without FidelityFX.
+- `amdgpu.lockup_timeout=10000` on the kernel command line helps the card recover
+  from long passes instead of resetting.
 
 ## Build and run on Linux
 
@@ -76,14 +123,15 @@ Mesh-shader emulation work:
 [cargo-xwin](https://github.com/rust-cross/cargo-xwin):
 
 ```sh
-cargo xwin build --locked --release -p victory --features diagnostics --bins --target x86_64-pc-windows-msvc
+RUSTFLAGS="-C target-cpu=znver2" cargo xwin build --locked --release -p victory --features diagnostics --bins --target x86_64-pc-windows-msvc
 linux/wine/build-wineserver.sh   # once per Proton Experimental update
+native/victory_uffd/build.sh     # only for the VICTORY_VIEW_SCAN prototype
 ```
 
 Run it with Proton from a batch file (Proton gives console programs no terminal),
 with `VICTORY_CACHE_DIR` and `VICTORY_DATA_DIR` set, Microsoft's
 `d3dcompiler_47.dll` next to `victory.exe` (`WINEDLLOVERRIDES=d3dcompiler_47=n,b`;
-Wine's own cannot compile the runtime's helper shaders), `VICTORY_INPLACE=0` and:
+Wine's own cannot compile the runtime's helper shaders), the settings above and:
 
 ```bat
 victory.exe run "Z:\path\to\game_scarlett_master.exe" --execute --console series-x
