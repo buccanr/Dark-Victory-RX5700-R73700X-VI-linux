@@ -3390,8 +3390,19 @@ impl State {
                 Ok(_) => (None, None),
                 Err(_) => (Some(host_signature(2, 12)?), Some(host_signature(0, 16)?)),
             };
+            // Under the batch (`VICTORY_MESH_BATCH`): a place of its own.
+            let place = if !me::batch_on() {
+                None
+            } else if let Ok(groups) = work {
+                Some(slot.reserve(list, u64::from(groups) * u64::from(m.group_bytes)))
+            } else if me::chunk() > 0 {
+                Some(slot.reserve(list, me::chunk().min(slot.scratch.bytes)))
+            } else {
+                None
+            };
             if let Err(source) = work {
-                if !slot.indirect_args(list, source, m.group_bytes, m.group_vertices) {
+                let room = if place.is_some() { me::chunk().min(slot.scratch.bytes) } else { slot.scratch.bytes };
+                if !slot.indirect_args(list, source, room, m.group_bytes, m.group_vertices) {
                     return None;
                 }
                 // Our pass bound its own compute pipeline.
@@ -3399,12 +3410,14 @@ impl State {
                 self.host_roots[1] = 0;
                 self.host_args[1].clear();
             }
-            slot.for_writes(list);
+            if place.is_none() {
+                slot.for_writes(list);
+            }
             if !self.bind_from(list, &m.expansion, true, false) {
                 return None;
             }
             // SAFETY: a live buffer the list keeps.
-            let records = unsafe { slot.scratch.records.GetGPUVirtualAddress() };
+            let records = unsafe { slot.scratch.records.GetGPUVirtualAddress() } + place.unwrap_or(0);
             self.root_uav_view(list, true, m.uav, records);
             let l = &list.list;
             // SAFETY: an open list with the expansion pass bound; the
@@ -3416,7 +3429,11 @@ impl State {
                     _ => unreachable!(),
                 }
             }
-            slot.for_reads(list);
+            if place.is_some() {
+                slot.batch_reads(list);
+            } else {
+                slot.for_reads(list);
+            }
             if !self.prepare_for(list, false, true) {
                 return None;
             }
@@ -3454,6 +3471,9 @@ impl State {
             Some(())
         })()
         .is_some();
+        if let Some(slot) = &slot {
+            list.mesh_left(slot.left());
+        }
         self.mesh_slot = slot;
         if ran {
             self.drew(Some(p));

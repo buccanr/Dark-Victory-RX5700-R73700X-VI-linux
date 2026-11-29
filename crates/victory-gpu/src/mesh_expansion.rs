@@ -12,6 +12,16 @@
 //! transition back to unordered access orders the writes after the last
 //! draw's reads.
 //!
+//! `VICTORY_MESH_BATCH=1` (off; for vkd3d-proton, where a UAV barrier is a
+//! global memory barrier and states are not checked) gives each draw its own
+//! place in the buffer, growing, and keeps the buffer in the unordered
+//! state: a draw's records are read in place after one UAV barrier, and the
+//! next draw's pass writes elsewhere, so the transition back is gone and
+//! the buffer is only waited for when it wraps. A list leaves the buffer in
+//! the common state where the next expects it. An indirect draw has no
+//! known size: with `VICTORY_MESH_BATCH_KB` (0, off) it gets that many KiB
+//! and runs empty past them, otherwise it takes the whole buffer as before.
+//!
 //! `VICTORY_MESH_EXPANSION_SKIP` (comma separated 16-digit shader hashes)
 //! leaves the mesh pipelines using such a mesh or pixel shader unexpanded,
 //! refused as without expansion: their draws are dropped.
@@ -36,6 +46,23 @@ pub(crate) static DIRECT: AtomicU64 = AtomicU64::new(0);
 pub(crate) static INDIRECT: AtomicU64 = AtomicU64::new(0);
 pub(crate) static GROUPS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static TOO_BIG: AtomicU64 = AtomicU64::new(0);
+/// Draws given a place of their own, runs between waits for the buffer, and
+/// barriers recorded.
+pub(crate) static BATCHED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static BATCHES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static BARRIERS: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_MESH_BATCH=1`: see the top.
+pub(crate) fn batch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_BATCH").is_some_and(|v| v == "1"))
+}
+
+/// Bytes an indirect draw gets under the batch (0: the whole buffer).
+pub(crate) fn chunk() -> u64 {
+    static KB: OnceLock<u64> = OnceLock::new();
+    *KB.get_or_init(|| std::env::var("VICTORY_MESH_BATCH_KB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) << 10)
+}
 
 /// One buffer of the ring: the records, and the arguments of an indirect
 /// draw (a dispatch at 0, a draw at 16).
@@ -55,6 +82,8 @@ pub(crate) struct Slot {
     pub(crate) scratch: Arc<Scratch>,
     records: D3D12_RESOURCE_STATES,
     args: D3D12_RESOURCE_STATES,
+    /// Where the next draw's records go under the batch.
+    offset: u64,
 }
 
 const RING: usize = 2;
@@ -103,7 +132,9 @@ pub(crate) fn slot<'a>(list: &HostList, slot: &'a mut Option<Slot>) -> Option<&'
             scratch,
             records: D3D12_RESOURCE_STATE_COMMON,
             args: D3D12_RESOURCE_STATE_COMMON,
+            offset: 0,
         });
+        BATCHES.fetch_add(1, Ordering::Relaxed);
     }
     slot.as_mut()
 }
@@ -126,6 +157,7 @@ fn barriers(list: &HostList, wanted: &mut [(&ID3D12Resource, &mut D3D12_RESOURCE
         }
     }
     if !b.is_empty() {
+        BARRIERS.fetch_add(1, Ordering::Relaxed);
         // SAFETY: an open list; the barriers name live resources in the
         // states this list left them in.
         unsafe { list.list.ResourceBarrier(&b) };
@@ -137,7 +169,43 @@ impl Slot {
     /// previous draw's reads.
     pub(crate) fn for_writes(&mut self, list: &HostList) {
         let records = self.scratch.records.clone();
-        barriers(list, &mut [(&records, &mut self.records, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)], false);
+        // Under the batch it may still be read from earlier draws.
+        let wait = batch_on() && self.records == D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        barriers(list, &mut [(&records, &mut self.records, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)], wait);
+        if batch_on() {
+            self.offset = self.scratch.bytes;
+        }
+    }
+
+    /// Under the batch: a place of `need` bytes for a draw's records, the
+    /// buffer writable; at the start, after the draws before it, if it is
+    /// full.
+    pub(crate) fn reserve(&mut self, list: &HostList, need: u64) -> u64 {
+        let need = need.max(1).next_multiple_of(256);
+        let wrap = self.offset + need > self.scratch.bytes;
+        let wait = wrap && self.records == D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let records = self.scratch.records.clone();
+        barriers(list, &mut [(&records, &mut self.records, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)], wait);
+        if wrap {
+            self.offset = 0;
+            BATCHES.fetch_add(1, Ordering::Relaxed);
+        }
+        let at = self.offset;
+        self.offset += need;
+        BATCHED.fetch_add(1, Ordering::Relaxed);
+        at
+    }
+
+    /// Under the batch, before the draw: the pass's writes seen by it, the
+    /// buffer left as it is.
+    pub(crate) fn batch_reads(&mut self, list: &HostList) {
+        let records = self.scratch.records.clone();
+        barriers(list, &mut [(&records, &mut self.records, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)], true);
+    }
+
+    /// For the list's close: the buffers' states as the list leaves them.
+    pub(crate) fn left(&self) -> [(ID3D12Resource, D3D12_RESOURCE_STATES); 2] {
+        [(self.scratch.records.clone(), self.records), (self.scratch.args.clone(), self.args)]
     }
 
     /// Before the draw: the records readable by the vertex stage, after
@@ -153,11 +221,11 @@ impl Slot {
     /// the record asks for more groups than the buffer holds. Leaves the
     /// arguments readable as such. Binds a compute pipeline of its own:
     /// the caller binds again after it.
-    pub(crate) fn indirect_args(&mut self, list: &HostList, source: u64, group_bytes: u32, group_vertices: u32) -> bool {
+    pub(crate) fn indirect_args(&mut self, list: &HostList, source: u64, room: u64, group_bytes: u32, group_vertices: u32) -> bool {
         let Some(a) = args_pass() else {
             return false;
         };
-        let most = (self.scratch.bytes / u64::from(group_bytes.max(1))).min(u64::from(u32::MAX)) as u32;
+        let most = (room / u64::from(group_bytes.max(1))).min(u64::from(u32::MAX)) as u32;
         let args = self.scratch.args.clone();
         barriers(list, &mut [(&args, &mut self.args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)], true);
         let constants = [group_vertices, most, 0, 0];
@@ -269,8 +337,8 @@ fn make_args_pass() -> windows::core::Result<ArgsPass> {
     }
 }
 
-/// For the frame line: expanded draws (direct, indirect), groups, and draws
-/// too big for the buffer, since the last call.
-pub(crate) fn take_counts() -> [u64; 4] {
-    [&DIRECT, &INDIRECT, &GROUPS, &TOO_BIG].map(|c| c.swap(0, Ordering::Relaxed))
+/// For the frame line: expanded draws (direct, indirect), groups, draws
+/// too big for the buffer, draws placed, runs between waits and barriers, since the last call.
+pub(crate) fn take_counts() -> [u64; 7] {
+    [&DIRECT, &INDIRECT, &GROUPS, &TOO_BIG, &BATCHED, &BATCHES, &BARRIERS].map(|c| c.swap(0, Ordering::Relaxed))
 }

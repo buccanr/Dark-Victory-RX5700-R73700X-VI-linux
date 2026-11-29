@@ -1480,6 +1480,9 @@ pub(crate) struct HostList {
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
+    /// The expansion buffers' states as the list's draws left them
+    /// ([`HostList::mesh_left`]).
+    mesh_left: Mutex<Vec<(ID3D12Resource, D3D12_RESOURCE_STATES)>>,
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
@@ -5133,6 +5136,7 @@ impl Host {
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
+                mesh_left: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
@@ -7376,6 +7380,7 @@ impl HostList {
             self.indirect_common(&scratch);
         }
         self.batches_common();
+        self.mesh_common();
         self.card_budget_out();
         self.take_coming();
         if recorded_buffers() {
@@ -8363,6 +8368,33 @@ impl HostList {
         // `batches_common`.)
         let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
         Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
+    }
+
+    /// Notes the states the mesh expansion buffers are left in; the list
+    /// closes with them common, where the next list expects them (they
+    /// were left readable, and the list after assumed the common state).
+    pub(crate) fn mesh_left(&self, left: [(ID3D12Resource, D3D12_RESOURCE_STATES); 2]) {
+        let mut all = self.mesh_left.lock().unwrap_or_else(|e| e.into_inner());
+        for (buffer, state) in left {
+            match all.iter_mut().find(|(b, _)| b.as_raw() == buffer.as_raw()) {
+                Some(entry) => entry.1 = state,
+                None => all.push((buffer, state)),
+            }
+        }
+    }
+
+    fn mesh_common(&self) {
+        let left = std::mem::take(&mut *self.mesh_left.lock().unwrap_or_else(|e| e.into_inner()));
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = left
+            .iter()
+            .filter(|(_, state)| *state != D3D12_RESOURCE_STATE_COMMON)
+            .map(|(b, state)| transition(b, *state, D3D12_RESOURCE_STATE_COMMON))
+            .collect();
+        if !barriers.is_empty() {
+            // SAFETY: an open list and live buffers this recording left in
+            // the states noted.
+            unsafe { self.list.ResourceBarrier(&barriers) };
+        }
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
@@ -10160,11 +10192,14 @@ impl Meter {
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
         );
         {
-            let [direct, indirect, groups, too_big] = crate::mesh_expansion::take_counts().map(|n| n as f64 / frames);
+            let [direct, indirect, groups, too_big, placed, runs, barriers] =
+                crate::mesh_expansion::take_counts().map(|n| n as f64 / frames);
             if direct + indirect + too_big > 0.0 {
                 tracing::info!(
                     "expanded mesh draws per frame (no host mesh shaders): {direct:.0} direct, {indirect:.0} indirect, \
-                     {groups:.0} direct groups, {too_big:.1} dropped for want of room (VICTORY_MESH_EXPANSION_MB)"
+                     {groups:.0} direct groups, {too_big:.1} dropped for want of room (VICTORY_MESH_EXPANSION_MB); \
+                     {barriers:.0} barriers, {placed:.0} draws placed in {runs:.1} runs of the buffer ({:.0} a run; VICTORY_MESH_BATCH=1)",
+                    if runs > 0.0 { placed / runs } else { 0.0 }
                 );
             }
         }
