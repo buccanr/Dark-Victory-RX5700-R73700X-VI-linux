@@ -12,6 +12,10 @@
 //! transition back to unordered access orders the writes after the last
 //! draw's reads.
 //!
+//! `VICTORY_MESH_EXPANSION_SKIP` (comma separated 16-digit shader hashes)
+//! leaves the mesh pipelines using such a mesh or pixel shader unexpanded,
+//! refused as without expansion: their draws are dropped.
+//!
 //! An indirect mesh draw (one record, no count) is turned on the GPU by a
 //! small pass of ours into a dispatch and a draw; one that asks for more
 //! groups than the buffer holds runs empty.

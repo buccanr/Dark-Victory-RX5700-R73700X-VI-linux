@@ -563,6 +563,16 @@ pub(crate) fn mesh_expansion_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_EXPANSION").is_none_or(|v| v != "0"))
 }
 
+/// The shader of `shaders` named in `VICTORY_MESH_EXPANSION_SKIP` (16-digit
+/// hashes, comma separated): its mesh pipeline stays unexpanded and refused.
+fn mesh_expansion_skipped<'a>(shaders: impl IntoIterator<Item = &'a Arc<Shader>>) -> Option<&'a str> {
+    static HASHES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let hashes = HASHES.get_or_init(|| {
+        super::parse_skip_hashes(&std::env::var("VICTORY_MESH_EXPANSION_SKIP").unwrap_or_default())
+    });
+    shaders.into_iter().map(|s| s.hash.as_str()).find(|h| hashes.iter().any(|x| x == h))
+}
+
 /// A mesh pipeline drawn without mesh shaders (after ITzNomadic/VIctory,
 /// from DanShag/deVIant): a compute pass writes each group's record into
 /// a buffer, and a draw of `group_vertices` vertices per group (one
@@ -784,6 +794,15 @@ impl HostPipeline {
             let Some(g) = g else {
                 return refuse("graphics state not kept (plain description)", shaders);
             };
+            if let Some(hash) = mesh_expansion_skipped(std::iter::once(mesh).chain(find("pixel"))) {
+                static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+                if !logged.iter().any(|h| h == hash) {
+                    logged.push(hash.to_owned());
+                    tracing::info!(hash, mesh = %mesh.hash, pixel = ?find("pixel").map(|p| &p.hash), "expanded mesh pipeline skipped by VICTORY_MESH_EXPANSION_SKIP");
+                }
+                return None;
+            }
             return match expanded_mesh_pipeline(host()?, mesh, find("pixel"), g) {
                 Ok(p) => Some(p),
                 Err(e) => {
