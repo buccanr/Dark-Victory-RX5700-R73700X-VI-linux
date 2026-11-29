@@ -585,22 +585,50 @@ pub(crate) fn one_instance() -> u64 {
     ONE_INSTANCE.load(Ordering::Relaxed)
 }
 
+/// Vertex shaders (hashes as logged) taken to ignore the instance whatever
+/// their signature says: the translator loads every system value the code
+/// touches, so a read nothing uses still puts SV_InstanceID in the signature.
+/// `VICTORY_ONE_INSTANCE=<hash>,..` (default 24abbd85477b8da6, the title's
+/// screen-tile pass, read as DXIL: no stores, no instance); `none`: no list.
+fn one_instance_list(hash: &str) -> bool {
+    static LIST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| std::env::var("VICTORY_ONE_INSTANCE").unwrap_or_else(|_| "24abbd85477b8da6".into()))
+        .split(',')
+        .any(|h| h.trim().eq_ignore_ascii_case(hash))
+}
+
 /// Whether the draws of `p` run one instance at most: its vertex shader
-/// does not read the instance ID, no vertex input steps by instance, and
-/// nothing in it stores, so more instances only repeat the same work (a
-/// title's screen-tile pass with a stale instance count ran for over ten
-/// seconds). `VICTORY_INSTANCE_BLIND=0`: as asked, as before.
+/// does not read the instance ID (or is listed, [`one_instance_list`]), no
+/// vertex input steps by instance, and nothing in it stores, so more
+/// instances only repeat the same work (a title's screen-tile pass with a
+/// stale instance count ran for over ten seconds). A listed shader skips the
+/// signature and store checks. `VICTORY_INSTANCE_BLIND=0`: as asked, as
+/// before. Logged once per pipeline, with the conditions that failed.
 fn instance_blind(p: &HostPipeline) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INSTANCE_BLIND").is_none_or(|v| v != "0"))
-        && !p.compute
-        && !p.mesh
-        && !p.inputs.iter().any(|e| e.per_instance)
-        && p.stages.iter().filter(|s| s.shader.stage == "vertex").all(|s| {
+    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_INSTANCE_BLIND").is_none_or(|v| v != "0"));
+    let vs = p.stages.iter().find(|s| s.shader.stage == "vertex");
+    let (hash, reads, stores, listed) = match vs {
+        Some(s) => {
             let t = s.translated();
-            !t.reads_instance && !t.stores
-        })
-        && p.stages.iter().any(|s| s.shader.stage == "vertex")
+            (s.shader.hash.as_str(), t.reads_instance, t.stores, one_instance_list(&s.shader.hash))
+        }
+        None => ("none", true, true, false),
+    };
+    let per_instance = p.inputs.iter().any(|e| e.per_instance);
+    let plain = !p.compute && !p.mesh && vs.is_some();
+    let verdict = on && plain && !per_instance && (listed || (!reads && !stores));
+    let key = p.pso.as_raw() as usize;
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&key) {
+        seen.push(key);
+        tracing::info!(
+            "indirect draws of pipeline {key:#x} (vertex {hash}) held to one instance: {verdict} (VICTORY_INSTANCE_BLIND on {on}, \
+             plain graphics {plain}, per-instance inputs {per_instance}, reads instance {reads}, stores {stores}, listed {listed})"
+        );
+    }
+    verdict
 }
 
 /// Draws recorded on the host GPU since the last frame line.
