@@ -975,6 +975,26 @@ fn create() -> windows::core::Result<Host> {
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        // Barycentrics for pixel shaders (`SV_Barycentrics`; vkd3d-proton reports
+        // VK_KHR_fragment_shader_barycentric here, which RADV on RDNA1 lacks).
+        // Without them pixel shaders read them from what the vertex stage
+        // passes (`victory_shader::emit::barycentric_gs`, the mesh expansion's
+        // vertex shader). `VICTORY_PASSED_BARY=1|0` forces passing on|off.
+        {
+            let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            let supported = device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+                .is_ok()
+                && o3.BarycentricsSupported.as_bool();
+            let forced = std::env::var("VICTORY_PASSED_BARY").ok().and_then(|v| match v.trim() {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            });
+            let passed = forced.unwrap_or(!supported);
+            tracing::info!(supported, forced, passed, "host barycentrics (else passed by the vertex stage)");
+            victory_shader::emit::set_passed_barycentrics(passed);
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

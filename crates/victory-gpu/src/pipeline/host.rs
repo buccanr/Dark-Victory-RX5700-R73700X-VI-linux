@@ -556,6 +556,14 @@ fn root_parts(host: &crate::host::Host, stages: &[(&Arc<Shader>, D3D12_SHADER_VI
     Some(RootParts { params, ranges, samplers, bound })
 }
 
+/// Pipelines whose pixel shader reads passed barycentrics (host without
+/// them), by who writes them: the expansion's vertex shader, a geometry
+/// stage ([`victory_shader::emit::barycentric_gs`]); and those with no stage
+/// to (refused).
+static BARY_MESH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static BARY_GS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static BARY_REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Mesh pipelines on a host without mesh shaders are expanded
 /// ([`expanded_mesh_pipeline`]); `VICTORY_MESH_EXPANSION=0` refuses them.
 pub(crate) fn mesh_expansion_on() -> bool {
@@ -701,6 +709,10 @@ fn expanded_mesh_pipeline(
         )
     }
     .map_err(|e| e.to_string())?;
+    if victory_shader::emit::reads_passed_barycentrics(ps) {
+        let n = BARY_MESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        tracing::info!(?mesh, ?pixel, mesh_pipelines = n, "the expansion's vertex shader writes the barycentrics its pixel shader reads");
+    }
     tracing::info!(?mesh, ?pixel, group_bytes = m.bytes_per_group, "host expanded mesh pipeline");
     crate::host::name(&pso, || format!("expanded {mesh:?} {pixel:?}"));
     let expansion = HostPipeline {
@@ -963,12 +975,42 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
         }
+        // A pixel shader that reads barycentrics on a host without them
+        // (`victory_shader::emit::barycentric_gs`, after cyberclanker/victory-rhi
+        // 30438d1): a geometry stage of ours passes each triangle on with its
+        // corners' barycentrics. The rectangle stage and lines and points have
+        // no such stage: those pipelines are refused (the host would refuse
+        // them for the unfed pixel inputs).
+        let mut bary_gs = None;
+        if let Some(ps) = stages.get(1).and_then(|(s, _)| s.translated())
+            && victory_shader::emit::reads_passed_barycentrics(&ps.host.dxil)
+        {
+            let triangles = g.topology.0 != RECTANGLES && (g.topology.0 == QUADS || g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+            let vs = &stages[0].0.translated()?.host.dxil;
+            let made = if triangles {
+                victory_shader::emit::barycentric_gs(vs, &ps.host.dxil).map_err(|e| e.to_string())
+            } else {
+                Err("not a triangle list (rectangles, lines or points)".into())
+            };
+            match made {
+                Ok(gs) => {
+                    let n = BARY_GS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    tracing::info!(?shaders, gs_pipelines = n, "a geometry stage passes the barycentrics its pixel shader reads");
+                    bary_gs = Some(gs);
+                }
+                Err(e) => {
+                    let n = BARY_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    tracing::warn!(error = %e, ?shaders, refused = n, "no geometry stage for barycentrics: pipeline refused");
+                    return None;
+                }
+            }
+        }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            GS: rect_gs.as_ref().or(bary_gs.as_ref()).map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -999,7 +1041,7 @@ impl HostPipeline {
         // library; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
             Some(gs) => super::library::name(
-                "graphics rectangles",
+                if bary_gs.is_some() { "graphics barycentrics" } else { "graphics rectangles" },
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
                 &state,
@@ -1023,7 +1065,7 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut made = make(&desc, &name(rect_gs.as_ref().or(bary_gs.as_ref())));
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
