@@ -336,7 +336,16 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
     let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    // `VICTORY_APU_SILENT=1` (a diagnostic): no decoding, silence of the
+    // packet's length, to see whether the decoding thread holds the frame.
+    static SILENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let silent = *SILENT.get_or_init(|| std::env::var("VICTORY_APU_SILENT").as_deref() == Ok("1"));
+    let decoded = if silent {
+        opus_pure::packet::samples(packet, 48_000).map(|n| n.min(MAX_FRAMES))
+    } else {
+        decoder.decode(packet, MAX_FRAMES, &mut pcm)
+    };
+    let decoded = match decoded {
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;
