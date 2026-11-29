@@ -10297,6 +10297,7 @@ impl Meter {
         );
         crate::indirect::merge::line(frames);
         crate::fetchstat::line(frames);
+        crate::viewscan::line(frames);
         {
             let [direct, indirect, groups, too_big, placed, runs, barriers] =
                 crate::mesh_expansion::take_counts().map(|n| n as f64 / frames);

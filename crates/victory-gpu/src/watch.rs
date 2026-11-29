@@ -831,6 +831,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    crate::viewscan::ours(at, len);
     // Our own title writes invalidate positive proofs even when no submission
     // asking is currently kept.
     state_changed();
@@ -959,7 +960,10 @@ pub(crate) fn writes_after(start: usize, end: usize, guarded: bool, after: u64) 
             }
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
-            let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            let scanned = crate::viewscan::before(first, last);
+            let guarded_blocks = guard(first * PAGE, last * PAGE);
+            crate::viewscan::after(scanned, guarded_blocks.as_deref());
+            let written = guarded_blocks.map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -2875,6 +2879,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    crate::viewscan::ours(at, len);
     if len != 0 {
         // The write may go through the kernel or beside a guard, where no
         // fault and no later asking is guaranteed to invalidate a proof.
@@ -3016,6 +3021,7 @@ pub fn stream_kernel_writing(at: usize, len: usize) -> KernelWrite {
 }
 
 fn begin_kernel_write(at: usize, len: usize, notify: bool) -> KernelWrite {
+    crate::viewscan::ours(at, len);
     if len != 0 {
         state_changed();
     }
@@ -3499,6 +3505,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     // written.
     crate::descriptor::host::remapped(at, len);
     // The views the runtime told us of there are no longer what it shows.
+    crate::viewscan::unregister(at, len);
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
@@ -3597,6 +3604,7 @@ pub(crate) fn install() {
             if opened != 0 {
                 g.opened(block);
                 drop(g);
+                crate::viewscan::faulted(block);
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);

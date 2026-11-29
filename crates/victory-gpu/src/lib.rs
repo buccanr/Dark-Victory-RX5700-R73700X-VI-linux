@@ -103,6 +103,7 @@ pub mod port_descriptors;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
+mod viewscan;
 mod watch;
 #[cfg(windows)]
 mod texback;
