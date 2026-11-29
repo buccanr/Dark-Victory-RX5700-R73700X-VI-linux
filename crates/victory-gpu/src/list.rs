@@ -2086,7 +2086,7 @@ impl ValueWait {
         met
     }
 
-    fn holds(&self) -> bool {
+    pub(crate) fn holds(&self) -> bool {
         let bytes = if self.wide { 8 } else { 4 };
         if self.address == 0 {
             return true;
@@ -2103,6 +2103,11 @@ impl ValueWait {
             return true;
         }
         self.holds_for(u64::from_le_bytes(raw))
+    }
+
+    /// Address, comparison, reference, wide.
+    pub(crate) fn describe(&self) -> (u64, u32, u64, bool) {
+        (self.address, self.comparison, self.reference, self.wide)
     }
 
     /// Where the value waited for is: address and bytes.

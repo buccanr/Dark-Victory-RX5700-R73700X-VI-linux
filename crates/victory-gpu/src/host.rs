@@ -4156,8 +4156,61 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> bool {
     }
     #[cfg(feature = "diagnostics")]
     let started = publication::active().then(std::time::Instant::now);
-    settle_now(WHY_VALUE);
+    let started_at = std::time::Instant::now();
+    let (address, comparison, reference, wide) = wait.describe();
+    let bytes = if wide { 8 } else { 4 };
+    let read = || {
+        let mut raw = [0u8; 8];
+        crate::host::read_into(address as *const u8, &mut raw[..bytes]).then(|| u64::from_le_bytes(raw))
+    };
+    let before = read();
+    let log = value_log_due();
+    let (why, air) = if log { value_classify(wait) } else { (String::new(), 0) };
+    let early = std::cell::Cell::new(false);
+    if value_early() && relay() && late() && let Some(host) = host() {
+        // Released as soon as the value is in title memory; else all landed.
+        let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        relay_wait(WHY_VALUE, |l| {
+            if l.line.is_empty() && !l.settling {
+                true
+            } else if wait.holds() {
+                early.set(true);
+                true
+            } else {
+                false
+            }
+        });
+    } else {
+        settle_now(WHY_VALUE);
+    }
     let met = wait.met();
+    let us = started_at.elapsed().as_micros() as u64;
+    VALUE_SETTLES[0].fetch_add(1, Ordering::Relaxed);
+    VALUE_SETTLES[1].fetch_add(us, Ordering::Relaxed);
+    if early.get() {
+        VALUE_SETTLES[2].fetch_add(1, Ordering::Relaxed);
+    }
+    if log {
+        let after = read();
+        let end = {
+            let l = line();
+            l.line.iter().filter(|i| matches!(i, Late::Run(_))).count() + usize::from(l.settling)
+        };
+        let produced = if !met {
+            "never true"
+        } else if before != after {
+            "produced by a landing"
+        } else {
+            "already true"
+        };
+        tracing::info!(
+            "value settle: {address:#x} {} cmp {comparison} ref {reference:#x} before {before:x?} after {after:x?} met {met} \
+             waited {:.2} ms early {} flights {air} -> {end}; {produced}; late_met_known None because: {why}",
+            if wide { "wide" } else { "32-bit" },
+            us as f64 / 1000.0,
+            if early.get() { "yes" } else { "no" },
+        );
+    }
     #[cfg(feature = "diagnostics")]
     if let Some(started) = started {
         let (address, bytes) = wait.place();
@@ -4169,6 +4222,85 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> bool {
         );
     }
     met
+}
+
+/// `VICTORY_VALUE_EARLY=1` (off by default): a settle for a memory value
+/// ends once memory meets the wait, not only when everything has landed.
+/// Only this path: no other settle is touched, and what late_met returns
+/// is asked of memory after it, as before. What the flights still in the
+/// air write (other title memory) is not landed then, as when
+/// `late_met_known` says yes.
+fn value_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_VALUE_EARLY"))
+}
+
+/// Value settles since the last frame line: count, microseconds, early.
+static VALUE_SETTLES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether this value settle is logged: the first 20, then one per 200 frames.
+fn value_log_due() -> bool {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 20 {
+        return true;
+    }
+    let frame = crate::queue::presented() as u64;
+    let last = LAST.load(Ordering::Relaxed);
+    frame >= last + 200 && LAST.compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
+/// Why `late_met_known` could not say: what in the air overlaps the
+/// address; and how many flights are in the air.
+fn value_classify(wait: &crate::list::ValueWait) -> (String, usize) {
+    let (address, bytes) = wait.place();
+    let l = line();
+    let mut out: Vec<String> = Vec::new();
+    let mut flights = 0;
+    let hit = |r: &(usize, usize)| r.0 < address + bytes && address < r.1;
+    for (i, item) in l.line.iter().enumerate() {
+        if let Late::Run(f) = item {
+            flights += 1;
+            for (shadow, ranges) in &f.back {
+                if let Some(r) = ranges.iter().find(|r| hit(r)) {
+                    out.push(format!(
+                        "declared shader write {:#x}..{:#x} (line #{i}, flight {} with {} lists, shadow {:p})",
+                        r.0, r.1, f.number, f.lists.len(), std::sync::Arc::as_ptr(shadow)
+                    ));
+                }
+            }
+            if let Some(r) = f.texture_back_ranges.iter().find(|r| hit(r)) {
+                out.push(format!("texture-back {:#x}..{:#x} (line #{i}, flight {})", r.0, r.1, f.number));
+            }
+        }
+    }
+    let writes = l.in_hand.iter().map(|(at, what, n)| (None, *at, *what, *n)).chain(
+        l.line.iter().enumerate().filter_map(|(i, item)| match item {
+            Late::Write(at, what, n) => Some((Some(i), *at, *what, *n)),
+            _ => None,
+        }),
+    );
+    for (i, at, what, n) in writes {
+        if at >= address + bytes || address >= at + n {
+            continue;
+        }
+        let place = i.map_or("being landed".to_string(), |i| format!("line #{i}"));
+        out.push(match what {
+            crate::queue::Written::Value(v) => {
+                format!("bottom-of-pipe value {v:#x} ({n} bytes at {at:#x}, {place}) does not satisfy or is narrower/offset")
+            }
+            crate::queue::Written::GpuTimestamp | crate::queue::Written::SystemTimestamp => {
+                format!("timestamp write ({n} bytes at {at:#x}, {place})")
+            }
+        });
+    }
+    if out.is_empty() && touches(&l.written, address, address + bytes) {
+        out.push("joined written ranges only (source flight already detached)".into());
+    }
+    if out.is_empty() {
+        out.push("none found".into());
+    }
+    (out.join("; "), flights)
 }
 
 /// [`late_met`] without a wait for the card; `None`: it has to be waited for.
@@ -4657,6 +4789,15 @@ fn late_line(frames: f64) {
             w[WHY_WRITES],
             w[WHY_FENCE],
         );
+    }
+    {
+        let v: Vec<f64> = VALUE_SETTLES.iter().map(|v| v.swap(0, Ordering::Relaxed) as f64).collect();
+        if v[0] > 0.0 {
+            tracing::info!(
+                "settles for a memory value per frame: {:.2}, {:.1} ms waited, {:.2} released early (VICTORY_VALUE_EARLY=1)",
+                v[0] / frames, v[1] / 1000.0 / frames, v[2] / frames
+            );
+        }
     }
     coherence::log(frames);
     if relay() {
