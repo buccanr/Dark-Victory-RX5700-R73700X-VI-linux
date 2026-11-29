@@ -91,6 +91,7 @@ mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
+mod mesh_expand;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -120,6 +121,7 @@ pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
+pub use mesh_expand::{MeshExpansion, SLOT_MESH_DATA};
 pub use shader::{
     LAUNCH_SPACE,
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -412,6 +414,29 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
+    with_program(container, emit)
+}
+
+/// Translates a mesh program to a compute meshlet writer and a vertex
+/// puller, for hosts without mesh shaders. The caller binds one buffer as
+/// the compute UAV and the vertex SRV ([`SLOT_MESH_DATA`]), moves it between
+/// the two states, and draws `vertices_per_group` vertices with one
+/// instance per compute group, both starting at zero.
+pub fn translate_mesh_expansion(container: &[u8]) -> Result<MeshExpansion, ShaderError> {
+    with_program(container, emit_mesh_expansion)
+}
+
+fn with_program<T>(
+    container: &[u8],
+    run: impl FnOnce(
+        &Container,
+        &NativeProgram,
+        &ir::Program,
+        &structure::Structured,
+        &io::Io,
+        &resource::Resources,
+    ) -> Result<T, ShaderError>,
+) -> Result<T, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
@@ -436,7 +461,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    run(&c, &native, &p, &st, &io, &res)
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -710,6 +735,21 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let l = lower::lower(&emission_parts(c, native, p, st, io, res)?)?;
+    let wave_size = l.wave_size;
+    Ok((host_shader(native.stage, res, l), wave_size))
+}
+
+/// What lowering takes: the program's stages and its signatures as the
+/// host declares them.
+fn emission_parts<'a>(
+    c: &Container,
+    native: &'a NativeProgram,
+    p: &'a ir::Program,
+    st: &'a structure::Structured,
+    io: &'a io::Io,
+    res: &'a resource::Resources,
+) -> Result<lower::Parts<'a>, ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -773,7 +813,7 @@ fn emit_program(
         }
         _ => 0,
     };
-    let l = lower::lower(&lower::Parts {
+    Ok(lower::Parts {
         native,
         p,
         st,
@@ -783,10 +823,60 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
-    })?;
-    let wave_size = l.wave_size;
-    let shader = HostShader {
-        stage: native.stage,
+    })
+}
+
+/// A mesh program as a compute pass writing one fixed-size record per group
+/// and a vertex shader drawing it ([`translate_mesh_expansion`]).
+pub fn emit_mesh_expansion(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<MeshExpansion, ShaderError> {
+    let parts = emission_parts(c, native, p, st, io, res)?;
+    if !parts.inputs.is_empty() {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "mesh expansion with an incompatible input signature",
+        });
+    }
+    // Only a descriptor lowered to a raw root UAV could share the register
+    // the expansion writes through.
+    if native.layout.iter().any(|root| {
+        root.slot == SLOT_MESH_DATA
+            && root.root == RootType::Descriptor
+            && native
+                .used
+                .iter()
+                .find(|used| used.user_data == root.user_data)
+                .is_some_and(|used| used.kind == crate::native::ResourceType::Uav)
+    }) {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "mesh expansion root UAV register in use",
+        });
+    }
+    let layout = mesh_expand::Layout::new(&native.io, &parts.outputs, &parts.prims)?;
+    let mut compute = host_shader(HwStage::Cs, res, lower::expand_mesh(&parts, layout)?);
+    // The expansion's own buffer is no title memory.
+    if let Some(writes) = &mut compute.buffer_writes {
+        writes.retain(|w| *w != BufferBinding::Root(SLOT_MESH_DATA));
+    }
+    let vertex = mesh_expand::vertex_shader(layout, parts.outputs);
+    Ok(MeshExpansion {
+        compute,
+        vertex,
+        bytes_per_group: layout.bytes_per_group,
+        vertices_per_group: layout.primitives * 3,
+    })
+}
+
+fn host_shader(stage: HwStage, res: &resource::Resources, l: lower::Lowered) -> HostShader {
+    HostShader {
+        stage,
         dxil: l.dxil,
         user_data: l.user_data,
         static_samplers: l
@@ -807,8 +897,7 @@ fn emit_program(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         buffer_writes: l.buffer_writes,
-    };
-    Ok((shader, wave_size))
+    }
 }
 
 /// The title's vertex output interpolation lives in PSV0. A float packed
@@ -966,6 +1055,36 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod tests {
+    /// `VICTORY_EXPANSION_DIR=<dir>`: translates every `*.mesh.cdxil` there
+    /// (as `VICTORY_SHADER_SAVE` writes them) to its mesh expansion, writing
+    /// `<stem>.expand-cs.dxil` and `<stem>.expand-vs.dxil` beside it, and
+    /// prints the counts and the reasons of those refused.
+    #[test]
+    #[ignore]
+    fn mesh_expansion_of_saved_programs() {
+        let Some(dir) = std::env::var_os("VICTORY_EXPANSION_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let (mut done, mut refused) = (0, std::collections::BTreeMap::<String, usize>::new());
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let Some(stem) = name.strip_suffix(".mesh.cdxil") else { continue };
+            match super::translate_mesh_expansion(&std::fs::read(&path).unwrap()) {
+                Ok(m) => {
+                    done += 1;
+                    std::fs::write(dir.join(format!("{stem}.expand-cs.dxil")), &m.compute.dxil).unwrap();
+                    std::fs::write(dir.join(format!("{stem}.expand-vs.dxil")), &m.vertex.dxil).unwrap();
+                    println!("{stem} group_bytes={} vertices={}", m.bytes_per_group, m.vertices_per_group);
+                }
+                Err(e) => *refused.entry(e.to_string()).or_default() += 1,
+            }
+        }
+        println!("expanded {done}");
+        for (why, n) in refused {
+            println!("refused {n}: {why}");
+        }
+    }
+
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
