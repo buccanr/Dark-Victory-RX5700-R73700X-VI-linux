@@ -1138,8 +1138,41 @@ fn own_bits_on() -> bool {
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+pub fn host_settings() -> [u32; 5] {
+    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna(), u32::from(passed_barycentrics())]
+}
+
+/// Barycentrics without host support (after cyberclanker/victory-rhi 30438d1,
+/// GPL-3.0-or-later; RADV on RDNA1 has no VK_KHR_fragment_shader_barycentric, and
+/// vkd3d-proton refuses every pipeline whose pixel shader uses `SV_Barycentrics`
+/// or `attributeAtVertex`): a pixel shader reads them from [`BARY_NAME`]
+/// inputs in rows [`BARY_ROW`] and the one after, which the mesh expansion's
+/// vertex shader or `barygs.rs`'s geometry shader writes. Part of the
+/// translation: the shader cache keys on it ([`host_settings`]).
+static PASSED_BARY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The semantic of the barycentrics a vertex or geometry stage passes.
+pub const BARY_NAME: &str = "VICTORYBARY";
+/// The first of the two rows they take: the last two a signature has, out of
+/// the title's way.
+pub const BARY_ROW: u32 = 30;
+
+/// Tells the translator that the host gives pixel shaders no barycentrics.
+pub fn set_passed_barycentrics(on: bool) {
+    PASSED_BARY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn passed_barycentrics() -> bool {
+    PASSED_BARY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `VICTORY_BARY_FLAT=1` (with passed barycentrics): a per-vertex attribute
+/// read (`attributeAtVertex`) gives the provoking vertex's value, flat
+/// across the triangle, instead of refusing the pixel shader (the reference's
+/// choice; the intrinsic is not available either).
+fn bary_flat() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BARY_FLAT").is_some_and(|v| v == "1"))
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2780,6 +2813,9 @@ impl<'a> Lower<'a> {
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
         }
+        if passed_barycentrics() {
+            return self.passed_barycentric(mode, index);
+        }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
         let bary = |e: &SigElement| e.kind == 28;
@@ -2819,6 +2855,41 @@ impl<'a> Lower<'a> {
         e.row = None;
         e.interp = mode;
         self.s.flags |= flags::BARYCENTRICS;
+        self.load_any_input(id, index + 1)
+    }
+
+    /// As [`Self::barycentric`] without host support: an ordinary input of
+    /// [`BARY_NAME`] in row `BARY_ROW + n`, `n` counting the elements as they
+    /// come (the stages that write them write both rows alike; the pixel
+    /// shader's own mode, centroid and sample too, interpolates them).
+    fn passed_barycentric(&mut self, mode: u8, index: u8) -> Val {
+        let bary = |e: &SigElement| e.name == BARY_NAME;
+        let id = match self.s.inputs.iter().position(|e| bary(e) && (e.interp == mode || e.usage == 0)) {
+            Some(id) => id,
+            None => {
+                let n = self.s.inputs.iter().filter(|e| bary(e)).count() as u32;
+                if n >= 2 {
+                    return Val::Missing("barycentrics of a third interpolation mode");
+                }
+                if self.s.inputs.iter().any(|e| e.row.is_some_and(|r| r == BARY_ROW + n)) {
+                    return Val::Missing("a pixel input in the passed barycentrics' rows");
+                }
+                self.s.inputs.push(SigElement {
+                    name: BARY_NAME.into(),
+                    index: n,
+                    kind: 0,
+                    comp: 9,
+                    interp: mode,
+                    row: Some(BARY_ROW + n),
+                    col: 0,
+                    cols: 3,
+                    usage: 0,
+                    half: false,
+                });
+                self.s.inputs.len() - 1
+            }
+        };
+        self.s.inputs[id].interp = mode;
         self.load_any_input(id, index + 1)
     }
 
@@ -10764,12 +10835,12 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
-        let v0 = self.vertex_input(id, col, 0);
+        let v0 = self.vertex_input(id, col, 0)?;
         let c = self.cur;
         let mut acc = p0.then_some(v0);
         for (k, w) in [(1, i), (2, j)] {
             let Some(w) = w else { continue };
-            let vk = self.vertex_input(id, col, k);
+            let vk = self.vertex_input(id, col, k)?;
             let d = self.s.m.bin(c, Bin::Sub, vk, v0);
             acc = Some(match acc {
                 Some(a) => self.fmad(w, d, a),
@@ -10782,7 +10853,19 @@ impl<'a> Lower<'a> {
 
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
-    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> Result<V, Why> {
+        if passed_barycentrics() {
+            // `attributeAtVertex` sets the Barycentrics feature flag, which
+            // the host refuses like `SV_Barycentrics`; the other vertices'
+            // values do not reach the pixel shader.
+            if !bary_flat() {
+                return Err("a per-vertex attribute read without host barycentrics (VICTORY_BARY_FLAT=1: flat)");
+            }
+            let Val::I32(bits) = self.load_any_input(id, col) else {
+                unreachable!("load_any_input gives bits")
+            };
+            return Ok(self.s.m.cast(self.s.entry, Cast::Bitcast, bits, self.s.t.f32));
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;
@@ -10807,11 +10890,11 @@ impl<'a> Lower<'a> {
             137,
             &args,
         );
-        if int {
+        Ok(if int {
             self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
         } else {
             v
-        }
+        })
     }
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit

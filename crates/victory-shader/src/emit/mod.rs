@@ -90,6 +90,7 @@ mod diff_tests;
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
+mod barygs;
 mod lower;
 mod mesh_expand;
 mod own_bits;
@@ -119,7 +120,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use barygs::{barycentric_gs, reads_passed_barycentrics};
+pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_passed_barycentrics};
 pub use rect::rect_list_gs;
 pub use mesh_expand::{MeshExpansion, SLOT_MESH_DATA};
 pub use shader::{
@@ -298,6 +300,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     }
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
+    out.push(u8::from(lower::passed_barycentrics()));
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
@@ -865,7 +868,14 @@ pub fn emit_mesh_expansion(
     if let Some(writes) = &mut compute.buffer_writes {
         writes.retain(|w| *w != BufferBinding::Root(SLOT_MESH_DATA));
     }
-    let vertex = mesh_expand::vertex_shader(layout, parts.outputs);
+    let passed = lower::passed_barycentrics();
+    if passed && parts.outputs.iter().any(|e| e.row.is_some_and(|r| r >= lower::BARY_ROW)) {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "a mesh program with outputs in the passed barycentrics' rows",
+        });
+    }
+    let vertex = mesh_expand::vertex_shader(layout, parts.outputs, passed);
     Ok(MeshExpansion {
         compute,
         vertex,

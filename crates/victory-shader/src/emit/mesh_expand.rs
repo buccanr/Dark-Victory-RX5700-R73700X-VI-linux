@@ -185,8 +185,11 @@ fn read(s: &mut Shader, block: usize, at: V) -> V {
 
 /// VertexID selects the corner and InstanceID selects the meshlet. Every
 /// corner makes the same validity decision, including the vertex-written
-/// masks, so an invalid primitive always has zero area.
-pub(super) fn vertex_shader(layout: Layout, outputs: Vec<SigElement>) -> HostShader {
+/// masks, so an invalid primitive always has zero area. With `passed`
+/// (barycentrics without host support, after cyberclanker/victory-rhi
+/// 30438d1) it also writes the barycentrics a pixel shader reads
+/// (`lower::BARY_NAME`): corner `vertex % 3` has weight 1, in both rows.
+pub(super) fn vertex_shader(layout: Layout, outputs: Vec<SigElement>, passed: bool) -> HostShader {
     let mut s = Shader::new(false);
     s.outputs = outputs;
     for (row, (name, kind)) in [("SV_VertexID", 1), ("SV_InstanceID", 2)]
@@ -305,6 +308,32 @@ pub(super) fn vertex_shader(layout: Layout, outputs: Vec<SigElement>) -> HostSha
     }
     s.m.terminate(emit_valid, Term::Br(done));
     s.m.terminate(emit_degenerate, Term::Br(done));
+    if passed {
+        // Both paths: a degenerate triangle has no area to shade.
+        let first = s.outputs.len() as u32;
+        for n in 0..2u32 {
+            s.outputs.push(SigElement {
+                name: super::lower::BARY_NAME.into(),
+                index: n,
+                kind: 0,
+                comp: 9,
+                interp: [2, 4][n as usize],
+                row: Some(super::lower::BARY_ROW + n),
+                col: 0,
+                cols: 3,
+                usage: 7,
+                half: false,
+            });
+            for col in 0..3u32 {
+                let k = s.m.i32(col);
+                let is = s.m.cmp(done, pred::EQ, corner, k);
+                let (one, none) = (s.m.f32(1f32.to_bits()), s.m.f32(0));
+                let weight = s.m.select(done, is, one, none);
+                let args = [s.m.i32(first + n), zero, s.m.i8(col as u8), weight];
+                s.op(done, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+            }
+        }
+    }
     s.m.terminate(done, Term::Ret);
     HostShader {
         stage: HwStage::Vs,
