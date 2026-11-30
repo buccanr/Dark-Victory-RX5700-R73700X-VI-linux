@@ -163,6 +163,12 @@ fn next_asking() -> u64 {
     ASKED.fetch_add(1, std::sync::atomic::Ordering::Release) + 1
 }
 
+/// Whether the journal holds a write of 64 KiB block `block` (the title's,
+/// or one of ours noted there) found by an asking after `after`.
+pub(crate) fn noted_after(block: usize, after: u64) -> bool {
+    journal().any_after(block, block + 1, after)
+}
+
 /// State that can make a previously proven-unchanged host-copy range false
 /// without another asking: guards opened or remapped, and an ahead asking
 /// ending. Askings themselves are numbered by [`ASKED`].
@@ -1291,6 +1297,174 @@ fn published_clear(block: usize) {
 /// no view.
 static PROTECTED: Bits = Bits::new();
 
+/// Blocks whose title view is `PAGE_NOACCESS` by `crate::landread`'s hand
+/// ([`close`]): guarded and clean as far as everything here knows (nothing
+/// can write them without a fault, as with a read-only guard), but no read
+/// goes through either. Set ahead of the protection, cleared after it is
+/// given back ([`reopen`]).
+static CLOSED: Bits = Bits::new();
+/// Blocks that were ever closed.
+static EVER_CLOSED: Bits = Bits::new();
+
+/// Whether 64 KiB block `block` (by number) is closed ([`close`]).
+#[inline]
+pub(crate) fn closed(block: usize) -> bool {
+    CLOSED.any(block, block + 1)
+}
+
+/// Whether it ever was.
+#[inline]
+pub(crate) fn ever_closed(block: usize) -> bool {
+    EVER_CLOSED.any(block, block + 1)
+}
+
+/// Blocks whose title view was ever made `PAGE_NOACCESS` here, even for a
+/// moment ([`close_groups`] rolls a group back if one view cannot be
+/// closed): a read that faulted on one meanwhile is made again.
+static SHUT_ONCE: Bits = Bits::new();
+
+/// Whether `block`'s title view was ever made inaccessible here.
+#[inline]
+pub(crate) fn shut_once(block: usize) -> bool {
+    SHUT_ONCE.any(block, block + 1)
+}
+
+/// What [`close_groups`] did with a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shut {
+    Closed,
+    /// The block of the copy is not guarded and clean.
+    NotGuarded,
+    /// Another view is not read-only by our hand together with it (not
+    /// guarded, or not noted aliased; for one view: noted aliased).
+    AliasNotGuarded,
+    /// Left alone for the kernel or a change of mapping, in a window of the
+    /// split refresh, bytes put in beside the guard not told yet, or closed
+    /// before.
+    Busy,
+    /// A protection was not as we left it, or could not be changed: every
+    /// view was given back what it had.
+    RolledBack,
+}
+
+/// Makes the title's views of each group inaccessible together: `groups`
+/// are lists of 64 KiB blocks (by number), each the block a copy holds
+/// first and then every other address the title sees the same pages at
+/// (`crate::inplace::beside_views`). Only if the first is a guarded block
+/// nothing wrote since its copy took it (read-only by our hand, clean), and
+/// every other is read-only by our hand together with it (`aliased`: what
+/// opens one opens them all); none left alone for the kernel or a change
+/// of mapping, in a split refresh's window, with bytes put in beside its
+/// guard and not yet told, or closed before. A group of one view is not
+/// shown at another address (not `aliased`), as before. All views are
+/// noted closed before the first is protected (a fault on any finds its
+/// bit); if one cannot be closed, all are given back what they had. The
+/// guards' state stays as it is (a closed block is a guarded one).
+pub(crate) fn close_groups(groups: &[Vec<usize>]) -> Vec<Shut> {
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY, VirtualProtect};
+    install();
+    let mut out = Vec::with_capacity(groups.len());
+    let g = guards();
+    for views in groups {
+        let Some(&primary) = views.first() else {
+            out.push(Shut::NotGuarded);
+            continue;
+        };
+        let several = views.len() > 1;
+        if !g.protected.contains(primary) || !g.clean.contains(primary) {
+            out.push(Shut::NotGuarded);
+            continue;
+        }
+        if views.iter().any(|&v| !g.protected.contains(v) || g.aliased.contains(v) != several) {
+            out.push(Shut::AliasNotGuarded);
+            continue;
+        }
+        if views.iter().any(|&v| {
+            g.left_alone(v)
+                || BESIDE.any(v, v + 1)
+                || BUSY.any(v, v + 1)
+                || EVER_CLOSED.any(v, v + 1)
+                || CLOSED.any(v, v + 1)
+        }) {
+            out.push(Shut::Busy);
+            continue;
+        }
+        // Ahead of the protection: a fault on any finds the bit.
+        for &v in views {
+            SHUT_ONCE.set(v);
+            CLOSED.set(v);
+        }
+        let mut done: Vec<(usize, u32)> = Vec::with_capacity(views.len());
+        let mut fine = true;
+        for &v in views {
+            let mut old = 0;
+            // SAFETY: title view memory we guard; only its protection changes.
+            let set = unsafe { VirtualProtect((v * BLOCK) as *const _, BLOCK, PAGE_NOACCESS, &mut old) } != 0;
+            if set {
+                done.push((v, old));
+            }
+            if !set || old != PAGE_READONLY {
+                fine = false;
+                break;
+            }
+        }
+        if fine {
+            for &v in views {
+                EVER_CLOSED.set(v);
+            }
+            out.push(Shut::Closed);
+            continue;
+        }
+        // Not as we left it: every view as it was, then the bits.
+        for &(v, old) in done.iter().rev() {
+            let mut was = 0;
+            // SAFETY: as above.
+            unsafe { VirtualProtect((v * BLOCK) as *const _, BLOCK, old, &mut was) };
+        }
+        for &v in views {
+            CLOSED.clear(v);
+        }
+        out.push(Shut::RolledBack);
+    }
+    drop(g);
+    out
+}
+
+/// Gives each of `blocks`, closed ones ([`close`]), the protection the
+/// guards' state says: read-only if it is still guarded, else read-write.
+pub(crate) fn reopen(blocks: &[usize]) {
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    let g = guards();
+    for &block in blocks {
+        if !CLOSED.any(block, block + 1) {
+            continue;
+        }
+        let to = if g.protected.contains(block) { PAGE_READONLY } else { PAGE_READWRITE };
+        let mut old = 0;
+        // SAFETY: a block we closed; only its protection changes.
+        unsafe {
+            if VirtualProtect((block * BLOCK) as *const _, BLOCK, to, &mut old) != 0 && old != PAGE_NOACCESS {
+                // Other memory is there now (the view went and came): as it is.
+                VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
+            }
+        }
+        // After the protection: who faulted on it and finds the bit gone
+        // finds the page as the guards have it.
+        CLOSED.clear(block);
+    }
+    drop(g);
+}
+
+/// Whether a read of `at` would go through now (a committed page, readable).
+pub(crate) fn readable_now(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    n != 0 && info.State == MEM_COMMIT && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && info.Protect != 0
+}
+
 /// The blocks the title's bytes were put in beside their guards
 /// ([`put_beside`]) and that no asking has told as written since. Such a
 /// block is as it was else: read-only, clean, and an asking that finds its
@@ -1333,7 +1507,9 @@ pub(crate) fn guards_any(at: usize, len: usize) -> bool {
 /// `wrapping_add`). `weight`: how much of the block's share it is.
 pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> Beside {
     use std::sync::atomic::Ordering::Relaxed;
-    if !light() || !view_guard() || !PROTECTED.any(block, block + 1) {
+    if !light() || !view_guard() || !PROTECTED.any(block, block + 1) || CLOSED.any(block, block + 1) {
+        // (A closed block's bytes are the card's: the store faults, and what
+        // the card holds comes back first, `crate::landread`.)
         return Beside::Cannot;
     }
     let count = put_count(block);
@@ -1348,6 +1524,11 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     let Some((page, shown)) = crate::inplace::beside_page(block * BLOCK) else {
         return Beside::Cannot;
     };
+    if shown.iter().any(|&view| view != 0 && CLOSED.any(view / BLOCK, view / BLOCK + 1)) {
+        // (Another view of the page left on the card: its group is brought
+        // back by the store's fault there, not put in beside.)
+        return Beside::Cannot;
+    }
     // Invalidate before the bytes move: a proof checked after the put but
     // before BESIDE is set must not reuse the earlier unchanged result.
     state_changed();
@@ -2039,6 +2220,9 @@ fn split_line(frames: f64) -> String {
 fn protect_set(from: usize, to: usize) -> bool {
     let _phase = crate::phases::enter(crate::phases::P::Guard);
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    // (Closed blocks are left out of the window, and none is closed while
+    // it is open: they are `BUSY`.)
+    debug_assert!(!CLOSED.any(from, to), "a closed block in {from:#x}..{to:#x} to be guarded");
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -2094,6 +2278,9 @@ fn refresh_split(
             if !g.clean.contains(block) {
                 targets.push(block);
             }
+        } else if CLOSED.any(block, block + 1) {
+            // (Unguarded while closed: no-access until it is brought back.)
+            crate::landread::guard_change_on_closed(&[block]);
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
             here.push(block);
         }
@@ -2113,7 +2300,12 @@ fn refresh_split(
     let mut candidates: Vec<usize> = Vec::new();
     for views in others.values() {
         for &o in views {
-            if here.binary_search(&o).is_err() && !g.protected.contains(o) && !g.left_alone(o) && !g.rests(o, rest) {
+            if here.binary_search(&o).is_err()
+                && !g.protected.contains(o)
+                && !g.left_alone(o)
+                && !g.rests(o, rest)
+                && !CLOSED.any(o, o + 1)
+            {
                 candidates.push(o);
             }
         }
@@ -2718,7 +2910,14 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     if g.left_alone(block) || g.rests(block, rest()) {
         return false;
     }
+    if CLOSED.any(block, block + 1) {
+        // Closed and not guarded (unguarded while closed): it stays
+        // no-access until it is brought back.
+        crate::landread::guard_change_on_closed(&[block]);
+        return false;
+    }
     // Ahead of the protection.
+    debug_assert!(!CLOSED.any(block, block + 1));
     PROTECTED.set(block);
     let _phase = crate::phases::enter(crate::phases::P::Guard);
     let mut old = 0;
@@ -2750,6 +2949,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
 fn protect_here(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
+        debug_assert!(!CLOSED.any(from, to), "a closed block in {from:#x}..{to:#x} to be guarded");
         let _phase = crate::phases::enter(crate::phases::P::Guard);
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
@@ -2781,6 +2981,17 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
         g.protected.insert_all(from..to);
         g.clean.insert_all(from..to);
     };
+    if CLOSED.any(from, to) {
+        // A run over a block left on the card would make it readable (the
+        // run's old protection is its first page's): around it.
+        let closed: Vec<usize> = (from..to).filter(|&b| CLOSED.any(b, b + 1)).collect();
+        crate::landread::guard_change_on_closed(&closed);
+        let open: Vec<usize> = (from..to).filter(|&b| !CLOSED.any(b, b + 1)).collect();
+        for (a, b) in runs_of(&open) {
+            protect_here(g, a, b);
+        }
+        return;
+    }
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
     if set(from, to) {
@@ -2879,8 +3090,22 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
         g.clean.remove(block);
         published_clear(block);
     }
+    // A block left on the card (`crate::landread`) keeps its no-access
+    // protection: whatever touches it waits for the card's bytes, and it
+    // is brought back soon (to read-write, being no longer guarded). The
+    // callers bring such blocks back before they get here; one closed in
+    // between is what this is for.
+    let closed: Vec<usize> = blocks.iter().copied().filter(|&b| CLOSED.any(b, b + 1)).collect();
+    if !closed.is_empty() {
+        crate::landread::guard_change_on_closed(&closed);
+    }
     for &block in blocks {
+        if CLOSED.any(block, block + 1) {
+            PROTECTED.clear(block);
+            continue;
+        }
         let mut old = 0;
+        debug_assert!(!CLOSED.any(block, block + 1));
         // SAFETY: a block we made read-only.
         unsafe {
             if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
@@ -2904,6 +3129,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    crate::landread::touch(at, len, crate::landread::Why::Write);
     crate::viewscan::ours(at, len);
     if len != 0 {
         // The write may go through the kernel or beside a guard, where no
@@ -2923,6 +3149,8 @@ pub fn writing(at: usize, len: usize) {
         }
         let _ = opened;
     }
+    // (One closed between the look above and the opening.)
+    crate::landread::touch(at, len, crate::landread::Why::Write);
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
 }
@@ -3046,6 +3274,7 @@ pub fn stream_kernel_writing(at: usize, len: usize) -> KernelWrite {
 }
 
 fn begin_kernel_write(at: usize, len: usize, notify: bool) -> KernelWrite {
+    crate::landread::touch(at, len, crate::landread::Why::Kernel);
     crate::viewscan::ours(at, len);
     if len != 0 {
         state_changed();
@@ -3066,6 +3295,9 @@ fn begin_kernel_write(at: usize, len: usize, notify: bool) -> KernelWrite {
             g.kernel.push((first, last));
         }
     }
+    // (One closed between the look above and the opening; none is closed
+    // while the range is left alone.)
+    crate::landread::touch(at, len, crate::landread::Why::Kernel);
     if notify {
         crate::descriptor::host::remapped(at, len);
     }
@@ -3135,6 +3367,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    crate::landread::touch(at, len, crate::landread::Why::Kernel);
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -3171,6 +3404,12 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
 /// again - and are, the pages noted written, which also has the next check
 /// guard the new view ([`cover`]).
 pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
+    if crate::landread::any_kept() {
+        // Another view of pages left on the card: they come back first.
+        for (at, n) in crate::inplace::views_of_section(section, offset, len) {
+            crate::landread::touch(at, n, crate::landread::Why::Mapping);
+        }
+    }
     if !view_guard() {
         return;
     }
@@ -3190,6 +3429,14 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     #[cfg(feature = "diagnostics")]
     ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
     unguard(&mut g, &blocks);
+    drop(g);
+    // (A group closed between the look above and the opening comes back
+    // before the new view is used.)
+    if crate::landread::any_kept() {
+        for (at, n) in ranges {
+            crate::landread::touch(at, n, crate::landread::Why::Mapping);
+        }
+    }
 }
 
 /// The runtime is about to unmap a view of which it maps a part again at
@@ -3198,6 +3445,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 /// ([`views_mapped`]). What is guarded of its pages at other views is opened,
 /// and not guarded again before the change is done ([`Remapping`]).
 pub fn title_memory_splitting(at: usize, len: usize) {
+    crate::landread::touch(at, len, crate::landread::Why::Mapping);
     let others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
     if others.is_empty() {
         return;
@@ -3211,12 +3459,18 @@ pub fn title_memory_splitting(at: usize, len: usize) {
         published_clear(other / BLOCK);
     }
     open(&mut g, at, at.saturating_add(len));
-    for other in others {
+    for &other in &others {
         open(&mut g, other, other + BLOCK);
         if CHANGING.get().0 {
             CHANGING.set((true, true));
             g.changing.push((other / BLOCK, other / BLOCK + 1));
         }
+    }
+    drop(g);
+    // (One closed between the look above and the opening.)
+    crate::landread::touch(at, len, crate::landread::Why::Mapping);
+    for other in others {
+        crate::landread::touch(other, BLOCK, crate::landread::Why::Mapping);
     }
 }
 
@@ -3433,6 +3687,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::landread::touch(at, len, crate::landread::Why::Mapping);
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -3443,6 +3698,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::landread::touch(at, len, crate::landread::Why::Mapping);
     if len != 0 {
         state_changed();
     }
@@ -3470,6 +3726,11 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    if crate::landread::any_kept() {
+        // (With no length: the whole allocation, wherever it ends.)
+        let n = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
+        crate::landread::touch(at, n, crate::landread::Why::Mapping);
+    }
     crate::viewscan::freed(at, len);
     let mut g = guards();
     let first = at / BLOCK;
@@ -3569,6 +3830,16 @@ pub(crate) fn install() {
         let r = unsafe { &*(*info).ExceptionRecord };
         const READ: usize = 0;
         const WRITE: usize = 1;
+        // A block whose bytes were left on the card (`crate::landread`):
+        // whoever touches it, they come back first, and the access is made
+        // again (a write then meets the guard, as any other).
+        if crate::landread::active()
+            && r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && crate::landread::fault(r.ExceptionInformation[1], r.ExceptionInformation[0] == WRITE, r.ExceptionAddress as usize)
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // A fault of our own copies (`crate::safecopy`): whatever it is, if
         // it is not a block we guard, the copy fails and goes on from there.
         let ours = crate::safecopy::failing_exit(r.ExceptionAddress as usize);
@@ -3597,6 +3868,10 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        if ours.is_none() {
+            // (A store of the title's: the block is not only the shaders'.)
+            crate::landread::stored(at);
+        }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.

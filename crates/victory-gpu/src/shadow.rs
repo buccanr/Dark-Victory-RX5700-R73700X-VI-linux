@@ -3370,6 +3370,9 @@ impl Shadow {
     /// copies does nothing ([`Shadow::update`], [`Shadow::gpu_writes`]).
     fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
         crate::host::name(&placed.buffer, || format!("title memory {start:#x}+{len:#x} in place"));
+        // The card reads the title's pages themselves from here on: what was
+        // left on the card of them comes back first.
+        crate::landread::touch(start as usize, len as usize, crate::landread::Why::Copy);
         let mut shadow = Shadow::new(placed.buffer, start as *mut u8, placed.gpu, start, len);
         // Not a copy: not counted with them, and nothing asks what the
         // title wrote there.
@@ -3914,8 +3917,10 @@ impl Shadow {
         }
         let base = start / PAGE;
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        // (A block left on the card holds nothing of the title's that the
+        // copy has not: `crate::landread`.)
         busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => !stale_pages_in(base, &copied, a, e, &written).is_empty(),
+            Some((_, written)) => stale_pages_in(base, &copied, a, e, &written).iter().any(|&page| !crate::watch::closed(page)),
             None => true,
         })
     }
@@ -3981,7 +3986,14 @@ impl Shadow {
             };
             let stale: Vec<usize> = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                stale_pages_in(base, &copied, a, e, &written)
+                let mut stale = stale_pages_in(base, &copied, a, e, &written);
+                if crate::landread::any_kept() {
+                    // Left on the card: nothing of the title's is there that
+                    // the copy has not, and its memory is not to be read
+                    // under the lock below.
+                    stale.retain(|&page| !crate::watch::closed(page));
+                }
+                stale
             };
             if stale.is_empty() {
                 continue;
@@ -4492,6 +4504,7 @@ impl Shadow {
     /// 4 KiB that title memory and the CPU's side have alike are left as they
     /// are, and nothing of them is sent ([`land_echo`]).
     fn take_landed(&self, from: usize, to: usize) -> usize {
+        let _refreshing = crate::landread::refreshing();
         let _phase = crate::phases::enter(crate::phases::P::UpCompare);
         crate::phases::bytes(crate::phases::B::UpCompare, to - from);
         thread_local! {
@@ -4558,6 +4571,7 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
+        let _refreshing = crate::landread::refreshing();
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
@@ -4605,6 +4619,7 @@ impl Shadow {
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
+        let _refreshing = crate::landread::refreshing();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
@@ -4636,6 +4651,87 @@ impl Shadow {
         self.card.is_some()
     }
 
+    /// Whether what shaders write to it may be left on the card
+    /// (`crate::landread`): a title buffer's copy in the card's memory, no
+    /// window and not in place.
+    pub(crate) fn leavable(&self) -> bool {
+        self.card.is_some() && !self.window && self.place.is_none()
+    }
+
+    /// Of `blocks` (64 KiB blocks of title memory, by number), those the
+    /// copy holds as title memory has them, as far as the journal says: it
+    /// took the block whole after the last write noted there (the title's,
+    /// or a landing's, which it is noted to hold: [`Shadow::landed`]). Its
+    /// next refresh would read nothing of them. For blocks about to be
+    /// closed (`crate::landread`), with no landing under way. None if the
+    /// copy is being refreshed now.
+    pub(crate) fn up_to_date(&self, blocks: &[usize]) -> Vec<usize> {
+        let Ok(copied) = self.copied.try_lock() else {
+            return Vec::new();
+        };
+        let base = self.start as usize / PAGE;
+        blocks
+            .iter()
+            .copied()
+            .filter(|&block| {
+                block
+                    .checked_sub(base)
+                    .and_then(|page| copied.get(page))
+                    .is_some_and(|&at| at != 0 && !crate::watch::noted_after(block, at))
+            })
+            .collect()
+    }
+
+    /// The title memory within this copy's, and within each of `ranges`
+    /// (other addresses of the same pages, say), that another host copy
+    /// holds too (a title buffer inside it or around it with a copy of its
+    /// own, a window, a copy of a single view's bytes, memory in place), and
+    /// what of `ranges` this copy holds itself: `(from, to, kind)`, in no
+    /// order (kinds: [`OTHER_BUFFER`] and the next ones). What shaders write
+    /// through this copy reaches those only by way of title memory. `None`
+    /// if one of the lists of copies is in use just now (not waited for: what
+    /// holds one may be waiting for the caller, `crate::landread`'s thread).
+    pub(crate) fn others_meeting(&self, ranges: &[(usize, usize)]) -> Option<Vec<(usize, usize, u8)>> {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let lo = ranges.iter().map(|r| r.0).fold(start, usize::min);
+        let hi = ranges.iter().map(|r| r.1).fold(end, usize::max);
+        let mut out = Vec::new();
+        for &(a, b) in ranges {
+            let (x, y) = (a.max(start), b.min(end));
+            if x < y {
+                out.push((x, y, OTHER_OWN));
+            }
+        }
+        let mut meet = |other: &Shadow, kind: u8| {
+            if other.id == self.id {
+                return;
+            }
+            let (os, oe) = (other.start as usize, (other.start + other.len) as usize);
+            let kind = if other.place.is_some() { OTHER_IN_PLACE } else { kind };
+            for &(a, b) in std::iter::once(&(start, end)).chain(ranges) {
+                let (x, y) = (os.max(a), oe.min(b));
+                if x < y {
+                    out.push((x, y, kind));
+                }
+            }
+        };
+        {
+            let buffers = BUFFERS.try_read().ok()?;
+            for entry in buffers.range(..(hi as u64, 0)).filter(|(_, e)| e.end > lo as u64) {
+                if let Some(other) = &entry.1.shadow {
+                    meet(other, OTHER_BUFFER);
+                }
+            }
+        }
+        for other in LOOSE.try_read().ok()?.values() {
+            meet(other, OTHER_LOOSE);
+        }
+        for (other, _) in EXACT.try_lock().ok()?.1.values() {
+            meet(other, OTHER_EXACT);
+        }
+        Some(out)
+    }
+
     /// Shaders store in it what is not declared: from here on only the dwords
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
@@ -4658,6 +4754,10 @@ impl Shadow {
         let Some(card) = &self.card else {
             return;
         };
+        // What is left on the card (`crate::landread`) is the card's alone:
+        // nothing of the CPU's side goes up over it.
+        let start = self.start as usize;
+        let runs = runs.flat_map(|(from, to)| crate::landread::open_parts(start + from, start + to)).map(|(a, b)| (a - start, b - start));
         let mut runs = runs.filter(|r| r.0 < r.1).peekable();
         if runs.peek().is_none() {
             return;
@@ -5035,6 +5135,23 @@ impl Shadow {
         fetched_after: u64,
         notes: &mut crate::land::Notes,
     ) -> u64 {
+        // SAFETY: the caller's.
+        unsafe { self.land_card_through(pieces.map(|(lo, hi, now)| (lo, hi, now, 0)), fetched_after, notes) }
+    }
+
+    /// [`Shadow::land_card`]; the fourth of each piece, if not 0, is an
+    /// address of ours that shows the title memory the piece goes into
+    /// (`crate::land::piece_through`), and then the title's own address is
+    /// not used.
+    ///
+    /// # Safety
+    /// [`Shadow::land_card`]'s, and `crate::land::piece_through`'s.
+    pub(crate) unsafe fn land_card_through(
+        &self,
+        pieces: impl Iterator<Item = (usize, usize, usize, usize)> + Clone,
+        fetched_after: u64,
+        notes: &mut crate::land::Notes,
+    ) -> u64 {
         let Some(card) = &self.card else {
             return 0;
         };
@@ -5053,7 +5170,7 @@ impl Shadow {
         let skip = if skip.len() > 1 { joined(skip) } else { skip };
         let mut gaps = Vec::new();
         let mut put = 0;
-        for (lo, hi, now) in pieces {
+        for (lo, hi, now, through) in pieces {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
@@ -5083,8 +5200,22 @@ impl Shadow {
             // title's bytes are kept out by the lock; the caller's.
             // Where title memory is not mapped the CPU's side keeps what
             // the card wrote, as before.
-            let merged =
-                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), parts, true, notes, self) };
+            let merged = unsafe {
+                match through {
+                    0 => crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), parts, true, notes, self),
+                    // (Not noted as taken by this copy: its next refresh looks
+                    // at the block, which may hold bytes of the title's too.)
+                    ours => crate::land::piece_through(
+                        self.start as usize + lo,
+                        ours,
+                        now as *const u8,
+                        self.data.add(lo),
+                        parts,
+                        notes,
+                        std::ptr::null(),
+                    ),
+                }
+            };
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.note_landing(lo, hi);
@@ -5140,7 +5271,9 @@ impl Shadow {
         let Some(at) = copied.get_mut(page) else {
             return false;
         };
-        let held = *at != 0 && *at >= before && crate::watch::block_published(block);
+        // (A block left on the card, `crate::landread`, with `trip`: nothing
+        // of the title's can have come since it was closed.)
+        let held = *at != 0 && (*at >= before && crate::watch::block_published(block) || crate::watch::closed(block));
         if held {
             *at = (*at).max(now);
         }
@@ -5384,6 +5517,15 @@ mod land_tests {
     }
 }
 
+/// Kinds of the other copies [`Shadow::others_meeting`] finds: a title
+/// buffer's, a loose one, an exact one, one in place, and the copy itself
+/// (over another of the ranges asked about).
+pub(crate) const OTHER_BUFFER: u8 = 0;
+pub(crate) const OTHER_LOOSE: u8 = 1;
+pub(crate) const OTHER_EXACT: u8 = 2;
+pub(crate) const OTHER_IN_PLACE: u8 = 3;
+pub(crate) const OTHER_OWN: u8 = 4;
+
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
@@ -5475,6 +5617,14 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
+    if crate::landread::active() {
+        // The memory is the title's to use for something else: what was left
+        // on the card of it comes back first (outside the lock).
+        let end = buffers_read().get(&(start, resource)).map(|e| e.end);
+        if let Some(end) = end {
+            crate::landread::touch(start as usize, (end - start) as usize, crate::landread::Why::Released);
+        }
+    }
     buffers().remove(&(start, resource));
 }
 
