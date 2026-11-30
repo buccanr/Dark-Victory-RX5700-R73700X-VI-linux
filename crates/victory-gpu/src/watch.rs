@@ -483,7 +483,18 @@ thread_local! {
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
+/// Memory of ours whose writers announce their writes, and processor-only
+/// title memory, may be answered without the kernel ([`crate::watchclass`]:
+/// `VICTORY_MEMORY_ANNOUNCED`, `VICTORY_UNWATCHED_CPU`).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    if let Some(answer) = crate::watchclass::answer(first, last, kernel_walk) {
+        return answer;
+    }
+    kernel_walk(first, last)
+}
+
+/// [`kernel_written`]'s kernel asking.
+fn kernel_walk(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     let _phase = crate::phases::enter(crate::phases::P::AskKernel);
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
@@ -494,7 +505,6 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             found.resize(count, 0);
         }
         let mut granularity = 0;
-        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
@@ -507,6 +517,13 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 &mut granularity,
             )
         } != 0;
+        crate::watchclass::asked(
+            first * PAGE,
+            last * PAGE,
+            started.elapsed().as_nanos() as u64,
+            if failed { 0 } else { count },
+            failed,
+        );
         #[cfg(feature = "diagnostics")]
         {
             tally(10, u64::from(failed));
@@ -2537,6 +2554,7 @@ impl std::hash::Hasher for PageHash {
 
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
+    crate::watchclass::landing(at, len);
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);

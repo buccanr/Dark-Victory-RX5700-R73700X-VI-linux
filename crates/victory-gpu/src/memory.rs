@@ -223,8 +223,9 @@ impl Memory {
     fn new() -> Option<Memory> {
         let host = host()?;
         let bytes = u64::from(MEMORY_PAGES) * 8;
-        // Zeroed, and watched for writes as the title's memory is.
-        let entries = crate::upload::reserve(bytes as usize)?;
+        // Zeroed, and watched for writes as the title's memory is (or, with
+        // `VICTORY_MEMORY_ANNOUNCED`, its writes announced).
+        let entries = crate::upload::reserve_announced(bytes as usize)?;
         let directory = crate::shadow::by_address(entries as u64, bytes)?;
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
         let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
@@ -390,7 +391,7 @@ impl Memory {
 
     /// Another arena's pages.
     fn another(&mut self) -> bool {
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
+        let Some(at) = crate::upload::reserve_announced(ARENA as usize) else {
             return false;
         };
         let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
@@ -421,6 +422,7 @@ impl Memory {
                 self.pages.remove(&page);
                 // SAFETY: an entry of the directory, under the mutex.
                 unsafe { self.entry(page).write_volatile(0) };
+                crate::watchclass::announce(self.entry(page) as usize, 8);
             }
         }
         self.stats.gone += 1;
@@ -536,7 +538,11 @@ impl Memory {
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
                 // SAFETY: a page of an arena of ours, under the mutex.
                 let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
-                self.stats.changed += merge(&title, ours, never) as u64 * 4;
+                let changed = merge(&title, ours, never);
+                if changed > 0 {
+                    crate::watchclass::announce(held.at + piece, PIECE);
+                }
+                self.stats.changed += changed as u64 * 4;
             }
             if never {
                 shadow.resend(base, base + PAGE as usize);
@@ -647,6 +653,7 @@ impl Memory {
             if *ours != title[..n] {
                 ours.copy_from_slice(&title[..n]);
                 crate::watch::wrote(held.at + at, n);
+                crate::watchclass::announce(held.at + at, n);
             }
             at += n;
         }
@@ -854,6 +861,7 @@ fn fill(entry: *mut u32, n: usize, offset: u64) {
         entry.add(1).write_volatile(offset as u32);
         entry.write_volatile(n as u32 + 1);
     }
+    crate::watchclass::announce(entry as usize, 8);
 }
 
 /// The bytes of a packed structure whose first two dwords these are: the
