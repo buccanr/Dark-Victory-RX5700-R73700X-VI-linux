@@ -370,6 +370,7 @@ pub fn title_memory_section_gone(section: usize) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    crate::watchclass::memory_changed(at, len);
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
@@ -394,6 +395,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    crate::watchclass::memory_changed(at, len);
     let mut v = views_mut();
     if v.views.is_empty() {
         return;
@@ -528,6 +530,18 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
         }
     }
     out
+}
+
+/// Whether any view we were told of shows a byte of `[start, end)`. A view
+/// of a section is never write-watched, so the kernel refuses an asking
+/// that touches one (`crate::watchclass`, `VICTORY_ASK_SKIP_REFUSED`).
+pub(crate) fn any_view(start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    let v = views();
+    v.views.range(..=start).next_back().is_some_and(|(base, view)| base + view.0 > start)
+        || v.views.range(start.saturating_add(1)..end).next().is_some()
 }
 
 /// The views we were told of, as `(start, end)` in address order.

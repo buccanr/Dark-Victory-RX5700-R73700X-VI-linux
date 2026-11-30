@@ -494,8 +494,16 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 }
 
 /// [`kernel_written`]'s kernel asking.
+/// `VICTORY_ASK_SKIP_REFUSED=1`: an asking the kernel would refuse (view
+/// memory, or a range it refused before with nothing mapped, allocated or
+/// freed there since) is answered `None` without the call, as the kernel
+/// would answer; `check` asks still and compares ([`crate::watchclass`]).
 fn kernel_walk(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
+    let foreseen = crate::watchclass::foresee(first * PAGE, last * PAGE);
+    if foreseen.skip() {
+        return None;
+    }
     let _phase = crate::phases::enter(crate::phases::P::AskKernel);
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     FOUND.with(|found| {
@@ -524,6 +532,7 @@ fn kernel_walk(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             if failed { 0 } else { count },
             failed,
         );
+        crate::watchclass::told(first * PAGE, last * PAGE, foreseen, failed);
         #[cfg(feature = "diagnostics")]
         {
             tally(10, u64::from(failed));
@@ -1662,6 +1671,7 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    crate::watchclass::memory_changed(at, len);
     if len == 0 || !known_holes() {
         return;
     }
@@ -3744,6 +3754,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // (With no length: the whole allocation, wherever it ends.)
+    crate::watchclass::memory_changed(at, if len != 0 { len } else { usize::MAX - at });
     if crate::landread::any_kept() {
         // (With no length: the whole allocation, wherever it ends.)
         let n = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
@@ -3803,6 +3815,7 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+    crate::watchclass::memory_changed(at, len);
     if len != 0 {
         state_changed();
     }
