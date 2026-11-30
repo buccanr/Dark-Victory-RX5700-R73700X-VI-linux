@@ -24,6 +24,7 @@ mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+mod fetchstat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
@@ -32,6 +33,7 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+mod drawcost;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -101,7 +103,9 @@ pub mod titlewrite;
 pub mod port_descriptors;
 #[cfg(windows)]
 mod upload;
+mod phases;
 #[cfg(windows)]
+mod viewscan;
 mod watch;
 #[cfg(windows)]
 mod texback;

@@ -476,7 +476,11 @@ pub(crate) fn behind_line(frames: f64) {
 /// will once those in the air have run.
 #[cfg(windows)]
 fn value_met(wait: &crate::list::ValueWait) -> bool {
-    wait.met() || (crate::host::late() && crate::host::late_met(wait))
+    let met = wait.met() || (crate::host::late() && crate::host::late_met(wait));
+    if met {
+        crate::host::value_released(wait);
+    }
+    met
 }
 
 fn queue<'a>(this: This) -> &'a Queue {
@@ -875,7 +879,6 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "diagnostics")]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }

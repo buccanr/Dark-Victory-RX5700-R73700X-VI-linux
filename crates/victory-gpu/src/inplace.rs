@@ -387,6 +387,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
     crate::watch::views_mapped(section, offset, len);
+    crate::viewscan::register(at, len);
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
@@ -527,6 +528,11 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
         }
     }
     out
+}
+
+/// The views we were told of, as `(start, end)` in address order.
+pub(crate) fn view_ranges() -> Vec<(usize, usize)> {
+    views().views.iter().map(|(&at, &(len, ..))| (at, at + len)).collect()
 }
 
 /// The address of the 64 KiB page shown at `page` in every title view that

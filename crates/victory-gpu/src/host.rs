@@ -3505,6 +3505,10 @@ static LINE: Mutex<Line> = Mutex::new(Line {
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
 fn line() -> std::sync::MutexGuard<'static, Line> {
+    if let Ok(line) = LINE.try_lock() {
+        return line;
+    }
+    let _phase = crate::phases::enter(crate::phases::P::LockLine);
     LINE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -4152,8 +4156,61 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> bool {
     }
     #[cfg(feature = "diagnostics")]
     let started = publication::active().then(std::time::Instant::now);
-    settle_now(WHY_VALUE);
+    let started_at = std::time::Instant::now();
+    let (address, comparison, reference, wide) = wait.describe();
+    let bytes = if wide { 8 } else { 4 };
+    let read = || {
+        let mut raw = [0u8; 8];
+        crate::host::read_into(address as *const u8, &mut raw[..bytes]).then(|| u64::from_le_bytes(raw))
+    };
+    let before = read();
+    let log = value_log_due();
+    let (why, air) = if log { value_classify(wait) } else { (String::new(), 0) };
+    let early = std::cell::Cell::new(false);
+    if value_early() && relay() && late() && let Some(host) = host() {
+        // Released as soon as the value is in title memory; else all landed.
+        let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        relay_wait(WHY_VALUE, |l| {
+            if l.line.is_empty() && !l.settling {
+                true
+            } else if wait.holds() {
+                early.set(true);
+                true
+            } else {
+                false
+            }
+        });
+    } else {
+        settle_now(WHY_VALUE);
+    }
     let met = wait.met();
+    let us = started_at.elapsed().as_micros() as u64;
+    VALUE_SETTLES[0].fetch_add(1, Ordering::Relaxed);
+    VALUE_SETTLES[1].fetch_add(us, Ordering::Relaxed);
+    if early.get() {
+        VALUE_SETTLES[2].fetch_add(1, Ordering::Relaxed);
+    }
+    if log {
+        let after = read();
+        let end = {
+            let l = line();
+            l.line.iter().filter(|i| matches!(i, Late::Run(_))).count() + usize::from(l.settling)
+        };
+        let produced = if !met {
+            "never true"
+        } else if before != after {
+            "produced by a landing"
+        } else {
+            "already true"
+        };
+        tracing::info!(
+            "value settle: {address:#x} {} cmp {comparison} ref {reference:#x} before {before:x?} after {after:x?} met {met} \
+             waited {:.2} ms early {} flights {air} -> {end}; {produced}; late_met_known None because: {why}",
+            if wide { "wide" } else { "32-bit" },
+            us as f64 / 1000.0,
+            if early.get() { "yes" } else { "no" },
+        );
+    }
     #[cfg(feature = "diagnostics")]
     if let Some(started) = started {
         let (address, bytes) = wait.place();
@@ -4167,39 +4224,198 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> bool {
     met
 }
 
+/// `VICTORY_VALUE_EARLY=1` (off by default): a settle for a memory value
+/// ends once memory meets the wait, not only when everything has landed.
+/// Only this path: no other settle is touched, and what late_met returns
+/// is asked of memory after it, as before. What the flights still in the
+/// air write (other title memory) is not landed then, as when
+/// `late_met_known` says yes.
+fn value_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_VALUE_EARLY"))
+}
+
+/// Value settles since the last frame line: count, microseconds, early.
+static VALUE_SETTLES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether this value settle is logged: the first 20, then one per 200 frames.
+fn value_log_due() -> bool {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 20 {
+        return true;
+    }
+    let frame = crate::queue::presented() as u64;
+    let last = LAST.load(Ordering::Relaxed);
+    frame >= last + 200 && LAST.compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
+/// Why `late_met_known` could not say: what in the air overlaps the
+/// address; and how many flights are in the air.
+fn value_classify(wait: &crate::list::ValueWait) -> (String, usize) {
+    let (address, bytes) = wait.place();
+    let l = line();
+    let mut out: Vec<String> = Vec::new();
+    let mut flights = 0;
+    let hit = |r: &(usize, usize)| r.0 < address + bytes && address < r.1;
+    for (i, item) in l.line.iter().enumerate() {
+        if let Late::Run(f) = item {
+            flights += 1;
+            for (shadow, ranges) in &f.back {
+                if let Some(r) = ranges.iter().find(|r| hit(r)) {
+                    out.push(format!(
+                        "declared shader write {:#x}..{:#x} (line #{i}, flight {} with {} lists, shadow {:p})",
+                        r.0, r.1, f.number, f.lists.len(), std::sync::Arc::as_ptr(shadow)
+                    ));
+                }
+            }
+            if let Some(r) = f.texture_back_ranges.iter().find(|r| hit(r)) {
+                out.push(format!("texture-back {:#x}..{:#x} (line #{i}, flight {})", r.0, r.1, f.number));
+            }
+        }
+    }
+    let writes = l.in_hand.iter().map(|(at, what, n)| (None, *at, *what, *n)).chain(
+        l.line.iter().enumerate().filter_map(|(i, item)| match item {
+            Late::Write(at, what, n) => Some((Some(i), *at, *what, *n)),
+            _ => None,
+        }),
+    );
+    for (i, at, what, n) in writes {
+        if at >= address + bytes || address >= at + n {
+            continue;
+        }
+        let place = i.map_or("being landed".to_string(), |i| format!("line #{i}"));
+        out.push(match what {
+            crate::queue::Written::Value(v) => {
+                format!("bottom-of-pipe value {v:#x} ({n} bytes at {at:#x}, {place}) does not satisfy or is narrower/offset")
+            }
+            crate::queue::Written::GpuTimestamp | crate::queue::Written::SystemTimestamp => {
+                format!("timestamp write ({n} bytes at {at:#x}, {place})")
+            }
+        });
+    }
+    if out.is_empty() && touches(&l.written, address, address + bytes) {
+        out.push("joined written ranges only (source flight already detached)".into());
+    }
+    if out.is_empty() {
+        out.push("none found".into());
+    }
+    (out.join("; "), flights)
+}
+
 /// [`late_met`] without a wait for the card; `None`: it has to be waited for.
 pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
     let (address, bytes) = wait.place();
-    {
-        let line = line();
-        if line.line.is_empty() && line.in_hand.is_empty() {
-            return Some(false);
+    let line = line();
+    if line.line.is_empty() && line.in_hand.is_empty() {
+        return Some(false);
+    }
+    let written = touches(&line.written, address, address + bytes);
+    // Whether anything but exact bottom-of-pipe values overlaps.
+    let mut odd = false;
+    // (With the relay: first the writes of flights being landed.)
+    let writes = line.in_hand.iter().map(|(at, what, n)| (at, what, n)).chain(line.line.iter().filter_map(|item| match item {
+        Late::Write(at, what, n) => Some((at, what, n)),
+        _ => None,
+    }));
+    for (at, what, n) in writes {
+        if *at >= address + bytes || address >= *at + *n {
+            continue;
         }
-        let mut unsure = touches(&line.written, address, address + bytes);
-        // (With the relay: first the writes of flights being landed.)
-        let writes = line.in_hand.iter().map(|(at, what, n)| (at, what, n)).chain(line.line.iter().filter_map(|item| match item {
-            Late::Write(at, what, n) => Some((at, what, n)),
-            _ => None,
-        }));
-        for (at, what, n) in writes {
-            if *at >= address + bytes || address >= *at + *n {
-                continue;
-            }
-            match what {
-                crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
-                    if wait.holds_for(*v) {
-                        LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
-                        return Some(true);
-                    }
+        match what {
+            crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
+                if wait.holds_for(*v) {
+                    LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
+                    return Some(true);
                 }
-                _ => unsure = true,
             }
-        }
-        if !unsure {
-            return Some(false);
+            _ => odd = true,
         }
     }
+    if !written && !odd {
+        return Some(false);
+    }
+    // Only a later submission can meet it: every overlap is an exact value
+    // that does not (`written` holds those writes' own ranges).
+    if !odd && value_hold() && matches!(wait.describe().1, 3 | 5 | 7) && only_writes(&line, address, address + bytes) && !wait.holds() {
+        value_held(wait);
+        return Some(false);
+    }
     None
+}
+
+/// Whether the joined written ranges touching `[from, to)` are covered by
+/// the bottom-of-pipe writes in the air, and no flight declares a range there.
+fn only_writes(line: &Line, from: usize, to: usize) -> bool {
+    let hit = |r: &(usize, usize)| r.0 < to && from < r.1;
+    let declared = line.line.iter().any(|item| match item {
+        Late::Run(f) => f.back.iter().any(|(_, r)| r.iter().any(hit)) || f.texture_back_ranges.iter().any(hit),
+        _ => false,
+    });
+    if declared {
+        return false;
+    }
+    let mut spans: Vec<(usize, usize)> = line
+        .in_hand
+        .iter()
+        .map(|(at, _, n)| (*at, at.saturating_add(*n)))
+        .chain(line.line.iter().filter_map(|i| match i {
+            Late::Write(at, _, n) => Some((*at, at.saturating_add(*n))),
+            _ => None,
+        }))
+        .collect();
+    spans.sort_unstable();
+    line.written.iter().filter(|r| hit(r)).all(|&(s, e)| {
+        let mut cursor = s;
+        for r in spans.iter().filter(|r| r.1 > s && r.0 < e) {
+            if r.0 > cursor {
+                break;
+            }
+            cursor = cursor.max(r.1);
+        }
+        cursor >= e
+    })
+}
+
+/// `VICTORY_VALUE_HOLD=1` (off by default: tested 2026-11-29 with no FPS
+/// gain and a purple-light glitch at start): a wait that nothing in the air
+/// can meet (`>=`, `>`, `==` against exact bottom-of-pipe values that do
+/// not meet it) keeps its part held, as with nothing in flight, instead of
+/// settling for it; a later submission or landing meets it.
+fn value_hold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_VALUE_HOLD"))
+}
+
+/// Holds taken by that rule, released, microseconds held.
+static VALUE_HOLDS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static HELD_SINCE: std::sync::Mutex<Vec<(u64, u64, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+
+/// A hold by the rule is taken (counted once per wait).
+fn value_held(wait: &crate::list::ValueWait) {
+    let (address, _, reference, _) = wait.describe();
+    let mut held = HELD_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    if !held.iter().any(|h| h.0 == address && h.1 == reference) {
+        if held.len() >= 64 {
+            held.remove(0);
+        }
+        held.push((address, reference, std::time::Instant::now()));
+        VALUE_HOLDS[0].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `wait` is met: if the rule held it, that ends.
+pub(crate) fn value_released(wait: &crate::list::ValueWait) {
+    let mut held = HELD_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    if held.is_empty() {
+        return;
+    }
+    let (address, _, reference, _) = wait.describe();
+    if let Some(i) = held.iter().position(|h| h.0 == address && h.1 == reference) {
+        let (.., since) = held.remove(i);
+        VALUE_HOLDS[1].fetch_add(1, Ordering::Relaxed);
+        VALUE_HOLDS[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
 }
 
 /// Settles the flights in the air, if any ([`Host::settle`]), for reason
@@ -4267,6 +4483,7 @@ pub(crate) fn settle_for_fence() {
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
+    let _phase = crate::phases::enter(crate::phases::P::Recycle);
     let landed: Vec<_> = {
         let mut line = line();
         let n = line.landed.len().saturating_sub(bury_lag() as usize);
@@ -4378,6 +4595,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
     let was_working = working(false);
     let waiting = std::time::Instant::now();
+    let _phase = crate::phases::enter(crate::phases::P::WaitRelay);
     let _waiting = crate::timeline::span(match why {
         WHY_SYNC => "waiting for landings: everything (a present, the sweep)",
         WHY_VALUE => "waiting for landings: a memory value",
@@ -4442,11 +4660,13 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead (VICTORY_RELAY=1)"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    crate::phases::register(crate::phases::C::RelayNone);
     loop {
         let next = {
             let mut line = line();
             loop {
                 if line.line.is_empty() {
+                    let _idle = crate::phases::idle(crate::phases::C::RelayNone);
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
@@ -4485,6 +4705,7 @@ fn relay_worker() {
             Ok(items) => host.relay_land(items, &mut fetch),
             Err(target) => {
                 let waiting = std::time::Instant::now();
+                let _idle = crate::phases::idle(crate::phases::C::RelayCard);
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
                 // SAFETY: the host's fence and this thread's event.
@@ -4648,6 +4869,22 @@ fn late_line(frames: f64) {
             w[WHY_WRITES],
             w[WHY_FENCE],
         );
+    }
+    {
+        let h: Vec<f64> = VALUE_HOLDS.iter().map(|v| v.swap(0, Ordering::Relaxed) as f64).collect();
+        if h[0] > 0.0 || h[1] > 0.0 {
+            tracing::info!(
+                "waits for a memory value held by VICTORY_VALUE_HOLD per frame: {:.2} taken, {:.2} released after {:.2} ms each",
+                h[0] / frames, h[1] / frames, if h[1] > 0.0 { h[2] / h[1] / 1000.0 } else { 0.0 }
+            );
+        }
+        let v: Vec<f64> = VALUE_SETTLES.iter().map(|v| v.swap(0, Ordering::Relaxed) as f64).collect();
+        if v[0] > 0.0 {
+            tracing::info!(
+                "settles for a memory value per frame: {:.2}, {:.1} ms waited, {:.2} released early (VICTORY_VALUE_EARLY=1)",
+                v[0] / frames, v[1] / 1000.0 / frames, v[2] / frames
+            );
+        }
     }
     coherence::log(frames);
     if relay() {
@@ -6281,6 +6518,8 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        crate::phases::claim_if_none();
+        let _phase = crate::phases::enter(crate::phases::P::Other);
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
         let _ = self.submit(runs, &[], false);
@@ -6299,6 +6538,8 @@ impl Host {
     /// [`Host::execute_late`] of parts of submissions in one: another begins
     /// at each place of `order` in `parts` ([`joins`]).
     pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+        crate::phases::claim_if_none();
+        let _phase = crate::phases::enter(crate::phases::P::Other);
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
@@ -6388,6 +6629,8 @@ impl Host {
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
+        crate::phases::claim_if_none();
+        let _phase = crate::phases::enter(crate::phases::P::Other);
         late_threads();
         let Some((submitted, sent)) = self.submit(&[list], &[], true) else {
             return 0;
@@ -6456,6 +6699,7 @@ impl Host {
         }
         let stale_wait = (why == WHY_STALE && coherence::enabled()).then(std::time::Instant::now);
         let was_working = working(true);
+        let _phase = crate::phases::enter(crate::phases::P::Land);
         let _settling = crate::timeline::span("settling flights");
         let mut counted = false;
         loop {
@@ -6488,6 +6732,7 @@ impl Host {
                             working(false);
                             #[cfg(feature = "diagnostics")]
                             let _card = crate::timeline::card_wait(Some(*submitted));
+                            let _phase = crate::phases::enter(crate::phases::P::WaitFence);
                             WaitForSingleObject(self.event, INFINITE);
                             stood(waiting);
                             working(true);
@@ -6644,7 +6889,10 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = {
+            let _phase = crate::phases::enter(crate::phases::P::LockSubmit);
+            self.submitted.lock().unwrap_or_else(|e| e.into_inner())
+        };
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -6656,7 +6904,12 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
-        let own = if late { self.card_steps(runs) } else { None };
+        let own = if late {
+            let _phase = crate::phases::enter(crate::phases::P::CardPlan);
+            self.card_steps(runs)
+        } else {
+            None
+        };
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
@@ -6680,7 +6933,10 @@ impl Host {
         ahead.part(13);
         // Descriptors the title copied into placed heaps directly, before
         // command lists that index those slots are submitted.
-        let heaps_synced = crate::descriptor::begin_sync_heaps(runs);
+        let heaps_synced = {
+            let _phase = crate::phases::enter(crate::phases::P::Descriptors);
+            crate::descriptor::begin_sync_heaps(runs)
+        };
         // That list runs first, and is one of the submission's from here on.
         let with: Vec<&HostList>;
         let runs = match &own {
@@ -6697,6 +6953,7 @@ impl Host {
         let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
         stage.next("submit: the sweep");
         let behind = late && flying();
+        let sweeping = crate::phases::enter(crate::phases::P::Sweep);
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
         // sweep waits for a submission that finds none in the air: there is
@@ -6718,6 +6975,7 @@ impl Host {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
+        drop(sweeping);
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
@@ -6791,6 +7049,7 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        let steps = crate::phases::enter(crate::phases::P::ListSteps);
         for list in runs {
             if gpu_upload::constants_enabled() {
                 list.local_constants.wait(self);
@@ -6801,6 +7060,7 @@ impl Host {
             let mut updates = Vec::new();
             if !pending.is_empty() {
                 batch.refresh_textures();
+                let _phase = crate::phases::enter(crate::phases::P::Textures);
                 updates.extend(pending.iter().filter_map(|upload| upload.prepare(self, list)));
             }
             if let Some(prelude) = list.prelude(self, &mut preludes, &updates) {
@@ -6809,6 +7069,7 @@ impl Host {
             lists.push(list.list.cast().ok());
         }
         batch.fill();
+        drop(steps);
         stage.next("submit: the last refreshes");
         batch.flush();
         crate::watch::ask_once_end();
@@ -6839,12 +7100,14 @@ impl Host {
         }
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
+        let planning = crate::phases::enter(crate::phases::P::CardPlan);
         let picked = crate::picked::declare(runs);
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
         }
         let declared = planned_writes.unwrap_or_else(|| declared_writes(runs));
         let card = self.card_before(&declared, &picked, flown);
+        drop(planning);
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -6856,10 +7119,16 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
-        drop(heaps_synced);
+        {
+            let _phase = crate::phases::enter(crate::phases::P::HeapWait);
+            drop(heaps_synced);
+        }
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
-        crate::descriptor::make_waiting();
+        {
+            let _phase = crate::phases::enter(crate::phases::P::Descriptors);
+            crate::descriptor::make_waiting();
+        }
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
@@ -6884,6 +7153,7 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let sending_phase = crate::phases::enter(crate::phases::P::Send);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -6893,6 +7163,7 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            drop(sending_phase);
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -9260,6 +9531,7 @@ impl Batch {
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
+        let _phase = crate::phases::enter(crate::phases::P::RefreshBook);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
@@ -9324,6 +9596,7 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+        let _phase = crate::phases::enter(crate::phases::P::RefreshBook);
         let mut front = FrontSpans::new();
         let mut due = Vec::new();
         let mut part = 0;
@@ -9416,6 +9689,7 @@ impl Batch {
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
     /// that `taken` names are not done on the CPU.
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
+        let _phase = crate::phases::enter(crate::phases::P::RefreshBook);
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut touches = Vec::new();
         'steps: for list in runs {
@@ -9469,6 +9743,8 @@ impl Batch {
         if self.fills.is_empty() {
             return;
         }
+        let _phase = crate::phases::enter(crate::phases::P::Fill);
+        crate::phases::bytes(crate::phases::B::Fill, self.fills.iter().map(|f| f.2).sum());
         let started = std::time::Instant::now();
         let copy = |fills: &[(usize, usize, usize, bool)]| {
             let mut local = false;
@@ -9498,6 +9774,7 @@ impl Batch {
 
     /// The textures due are brought up to date.
     fn refresh_textures(&mut self) {
+        let _phase = crate::phases::enter(crate::phases::P::Textures);
         if self.due.len() < 2 || !wide_textures() {
             self.due.drain(..).for_each(|staging| staging.refresh());
             return;
@@ -9513,6 +9790,7 @@ impl Batch {
     }
 
     fn flush(&mut self) {
+        let _phase = crate::phases::enter(crate::phases::P::RefreshBook);
         self.refresh_textures();
         self.index.clear();
         if self.refreshes.is_empty() {
@@ -9598,11 +9876,22 @@ impl Batch {
 /// Copies a large, wholly mapped source range with the platform's optimized
 /// `memcpy` while the runtime is kept from remapping it. False leaves the
 /// destination untouched so the caller can use [`copy_mapped`]'s sparse read.
+#[track_caller]
 pub(crate) fn copy_mapped_stable(dst: *mut u8, src: *const u8, len: usize) -> bool {
     const MIN: usize = 4 << 20;
     if len < MIN {
         return false;
     }
+    if copy_mapped_stable_inner(dst, src, len) {
+        if crate::fetchstat::on() {
+            crate::fetchstat::read(src as usize, len, std::panic::Location::caller().file());
+        }
+        return true;
+    }
+    false
+}
+
+fn copy_mapped_stable_inner(dst: *mut u8, src: *const u8, len: usize) -> bool {
     #[cfg(feature = "diagnostics")]
     if crate::copystat::mode() != 0 {
         return false;
@@ -9641,7 +9930,11 @@ pub(crate) fn copy_mapped_stable(dst: *mut u8, src: *const u8, len: usize) -> bo
 /// reports an unmapped page instead of faulting. Asking `VirtualQuery` first
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
+#[track_caller]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    if !title_dst && crate::fetchstat::on() {
+        crate::fetchstat::read(src as usize, len, std::panic::Location::caller().file());
+    }
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
@@ -9793,7 +10086,11 @@ fn zero(to: *mut u8, n: usize) {
 
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
+#[track_caller]
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
+    if crate::fetchstat::on() {
+        crate::fetchstat::read(src as usize, dst.len(), std::panic::Location::caller().file());
+    }
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
@@ -9802,7 +10099,11 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// runtime remaps title memory (the kernel, or a copy that takes the fault,
 /// reads). What the runtime's record says is mapped is read in one go each,
 /// and by pieces where that fails; memory it has no record of by pieces.
+#[track_caller]
 pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
+    if crate::fetchstat::on() {
+        crate::fetchstat::read(src as usize, dst.len(), std::panic::Location::caller().file());
+    }
     let (start, len) = (src as usize, dst.len());
     let mut got = 0;
     let mut covered = 0;
@@ -10232,6 +10533,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        crate::fetchstat::frame();
         let now = std::time::Instant::now();
         if let Some(last) = self.last_present.replace(now) {
             let interval = now.duration_since(last);
@@ -10272,6 +10574,8 @@ impl Meter {
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
         );
         crate::indirect::merge::line(frames);
+        crate::fetchstat::line(frames);
+        crate::viewscan::line(frames);
         {
             let [direct, indirect, groups, too_big, placed, runs, barriers] =
                 crate::mesh_expansion::take_counts().map(|n| n as f64 / frames);
@@ -10299,6 +10603,7 @@ impl Meter {
         crate::shadow::back_line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
+        crate::phases::line(frames, ms);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if passes + compares > 0.0 {
@@ -10460,6 +10765,7 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            crate::drawcost::log(frames);
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
@@ -10556,6 +10862,7 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        let _phase = crate::phases::enter(crate::phases::P::Present);
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
