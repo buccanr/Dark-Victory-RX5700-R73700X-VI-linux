@@ -4642,6 +4642,87 @@ struct RelayFetch {
     had: crate::land::Had,
 }
 
+/// What `crate::landread`'s thread fetches a closed block's bytes with: a
+/// list for the drawing queue, a fence and an event of its own, and the
+/// memory the bytes come down to (buffer, mapping, bytes).
+pub(crate) struct LeftFetch {
+    list: Prelude,
+    fence: ID3D12Fence,
+    event: HANDLE,
+    sent: u64,
+    buffer: Option<(ID3D12Resource, usize, u64)>,
+}
+
+impl Host {
+    /// Fetches `runs` (copy, offsets from and to, where in the fetch's
+    /// memory) of copies in the card's memory, `total` bytes, on the drawing
+    /// queue, behind everything sent so far, and waits for them. Where the
+    /// bytes are, and the number of the last send to copies in the card's
+    /// memory that the fetch ran behind ([`QUEUE_ORDER`]). Takes neither the
+    /// submission lock nor the line's.
+    pub(crate) fn left_fetch(
+        &self,
+        fetch: &mut Option<LeftFetch>,
+        runs: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)],
+        total: u64,
+    ) -> Option<(usize, u64)> {
+        if fetch.is_none() {
+            // SAFETY: plain objects of our own.
+            *fetch = unsafe {
+                (|| {
+                    Some(LeftFetch {
+                        list: self.make_prelude()?,
+                        fence: self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?,
+                        event: CreateEventW(None, false, false, None).ok()?,
+                        sent: 0,
+                        buffer: None,
+                    })
+                })()
+            };
+        }
+        let f = fetch.as_mut()?;
+        if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
+            drop(f.buffer.take());
+            let size = total.next_multiple_of(1 << 20);
+            f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+        }
+        let (buffer, data, _) = f.buffer.clone()?;
+        f.sent += 1;
+        let ((allocator, list), sent) = (&f.list, f.sent);
+        // SAFETY: the list's last run was waited for by this thread; live
+        // buffers (the caller holds the copies), the ranges inside them; the
+        // fence and the event are this fetch's.
+        let ran = unsafe {
+            (|| -> windows::core::Result<u64> {
+                allocator.Reset()?;
+                list.Reset(allocator, None)?;
+                for (shadow, lo, hi, at) in runs {
+                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                }
+                list.Close()?;
+                let lists = [Some(list.cast::<ID3D12CommandList>()?)];
+                // In the order of the queue: the sends of title bytes so far
+                // are ahead of this fetch, every later one behind it.
+                let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                self.queue.ExecuteCommandLists(&lists);
+                let after = *order;
+                drop(order);
+                self.queue.Signal(&f.fence, sent)?;
+                f.fence.SetEventOnCompletion(sent, f.event)?;
+                WaitForSingleObject(f.event, INFINITE);
+                Ok(after)
+            })()
+        };
+        match ran {
+            Ok(after) => Some((data, after)),
+            Err(e) => {
+                tracing::error!(error = %e, "what was left on the card could not be fetched (VICTORY_LAND_READ_ONLY)");
+                None
+            }
+        }
+    }
+}
+
 /// The thread that lands flights ([`relay`]): as soon as the card has run
 /// the first flights of the line it takes them, with what follows them,
 /// and does what they left to do ([`Host::relay_land`]); else it waits for
@@ -4921,6 +5002,7 @@ fn late_line(frames: f64) {
         }
     }
     crate::land::log(frames);
+    crate::landread::log(frames);
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -5938,6 +6020,9 @@ impl Host {
     /// there is one.
     fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
         use crate::land;
+        // One landing or bring-back at a time, from the choice of pieces to
+        // the end of their merge (`crate::landread::turn`).
+        let _turn = crate::landread::turn();
         let gathering = std::time::Instant::now();
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -5982,6 +6067,13 @@ impl Host {
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
+                            // Left on the card (`VICTORY_LAND_READ_ONLY=1`): its
+                            // block is closed to the title, and what touches it
+                            // fetches it first.
+                            if crate::landread::leaves(&r.shadow, key.1, key.2) {
+                                seen.insert((copy, lo, hi));
+                                continue;
+                            }
                             if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
                                 land::count(land::stat::HAD, 1);
                                 land::count(land::stat::HAD_BYTES, (hi - lo) as u64);
@@ -9884,6 +9976,7 @@ pub(crate) fn copy_mapped_stable(dst: *mut u8, src: *const u8, len: usize) -> bo
         if crate::fetchstat::on() {
             crate::fetchstat::read(src as usize, len, std::panic::Location::caller().file());
         }
+        crate::landread::host_read(src as usize, len, std::panic::Location::caller().file());
         return true;
     }
     false
@@ -9932,6 +10025,9 @@ fn copy_mapped_stable_inner(dst: *mut u8, src: *const u8, len: usize) -> bool {
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     if !title_dst && crate::fetchstat::on() {
         crate::fetchstat::read(src as usize, len, std::panic::Location::caller().file());
+    }
+    if !title_dst {
+        crate::landread::host_read(src as usize, len, std::panic::Location::caller().file());
     }
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
@@ -10089,6 +10185,7 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     if crate::fetchstat::on() {
         crate::fetchstat::read(src as usize, dst.len(), std::panic::Location::caller().file());
     }
+    crate::landread::host_read(src as usize, dst.len(), std::panic::Location::caller().file());
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
@@ -10102,6 +10199,7 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
     if crate::fetchstat::on() {
         crate::fetchstat::read(src as usize, dst.len(), std::panic::Location::caller().file());
     }
+    crate::landread::host_read(src as usize, dst.len(), std::panic::Location::caller().file());
     let (start, len) = (src as usize, dst.len());
     let mut got = 0;
     let mut covered = 0;
@@ -10532,6 +10630,7 @@ impl Meter {
         crate::copystat::presented();
         self.frames += 1;
         crate::fetchstat::frame();
+        crate::landread::frame();
         let now = std::time::Instant::now();
         if let Some(last) = self.last_present.replace(now) {
             let interval = now.duration_since(last);

@@ -606,7 +606,27 @@ pub(crate) unsafe fn piece(
     copy: *const crate::shadow::Shadow,
 ) -> u64 {
     // SAFETY: the caller's.
-    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
+    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy, None) }
+}
+
+/// [`piece`] through `ours`, an address of ours that shows the title memory
+/// at `title` (`crate::inplace::beside_page`, asked earlier): nothing is
+/// looked up and the title's own address is never used (`crate::landread`,
+/// whose blocks the title's view does not let through).
+///
+/// # Safety
+/// [`piece`]'s; and `ours` shows the same pages as `title` for the piece.
+pub(crate) unsafe fn piece_through(
+    title: usize,
+    ours: usize,
+    now: *const u8,
+    held: *mut u8,
+    parts: &[(usize, usize)],
+    notes: &mut Notes,
+    copy: *const crate::shadow::Shadow,
+) -> u64 {
+    // SAFETY: the caller's.
+    unsafe { piece_at(title, now, held, parts, true, notes, true, copy, Some(ours)) }
 }
 
 /// [`piece`], and whether a view of ours is looked for.
@@ -623,6 +643,7 @@ unsafe fn piece_at(
     notes: &mut Notes,
     beside: bool,
     copy: *const crate::shadow::Shadow,
+    through: Option<usize>,
 ) -> u64 {
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
@@ -631,8 +652,12 @@ unsafe fn piece_at(
     // view's address stays where the title sees `title`. Not waited for: if
     // a change is under way, what the record of the views says now does
     // ([`anytime`]), or the title's own address.
-    let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
-    let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
+    let reading = (beside && through.is_none()).then(crate::watch::title_memory_reading_now).flatten();
+    let beside = match through {
+        Some(ours) => Some(ours),
+        None if reading.is_some() || beside && anytime() => crate::inplace::beside(title, end),
+        None => None,
+    };
     count(stat::PIECES, 1);
     count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
     // The pages that differ, before any is written: none, and the guard
