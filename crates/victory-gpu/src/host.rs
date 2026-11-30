@@ -4377,12 +4377,14 @@ fn only_writes(line: &Line, from: usize, to: usize) -> bool {
     })
 }
 
-/// `VICTORY_VALUE_HOLD=0` (on by default): a wait that nothing in the air
+/// `VICTORY_VALUE_HOLD=1` (off by default: tested 2026-11-29 with no FPS
+/// gain and a purple-light glitch at start): a wait that nothing in the air
 /// can meet (`>=`, `>`, `==` against exact bottom-of-pipe values that do
 /// not meet it) keeps its part held, as with nothing in flight, instead of
 /// settling for it; a later submission or landing meets it.
 fn value_hold() -> bool {
-    crate::toggled!("VICTORY_VALUE_HOLD")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_VALUE_HOLD"))
 }
 
 /// Holds taken by that rule, released, microseconds held.

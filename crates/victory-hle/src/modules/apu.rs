@@ -3,10 +3,11 @@
 //! A title connects once for one kind of processing, gets a block of memory
 //! for its packets and output, and then queues per-stream commands
 //! (activate, process, reset, deactivate) and dequeues one result per
-//! command. By default we decode each command when it is queued, so its
-//! result is ready at once; with `VICTORY_APU_ASYNC=1` a worker thread per
-//! connection decodes in queue order and a dequeue answers "no result yet"
-//! until the oldest command is done. Results always come in command order.
+//! command. By default a worker thread per connection decodes in queue
+//! order and a dequeue answers "no result yet" until the oldest command is
+//! done; with `VICTORY_APU_ASYNC=0` we decode each command when it is
+//! queued, so its result is ready at once. Results always come in command
+//! order.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -132,7 +133,7 @@ pub struct Connection {
     event: HANDLE,
     options: u32,
     per_stream: u32,
-    /// Decode on a worker thread (`VICTORY_APU_ASYNC=1`) instead of inline.
+    /// Decode on a worker thread (default; `VICTORY_APU_ASYNC=0` decodes inline).
     asynchronous: bool,
     shared: Arc<Shared>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -202,10 +203,11 @@ struct Stats {
     polls_pending: AtomicU64,
 }
 
-/// `VICTORY_APU_ASYNC=1`, read once.
+/// On unless `VICTORY_APU_ASYNC=0`, read once (on by default since
+/// 2026-11-30: about +1 FPS, sound fine, no polls left without a result).
 fn async_enabled() -> bool {
     static ASYNC: OnceLock<bool> = OnceLock::new();
-    *ASYNC.get_or_init(|| std::env::var("VICTORY_APU_ASYNC").as_deref() == Ok("1"))
+    *ASYNC.get_or_init(|| std::env::var("VICTORY_APU_ASYNC").as_deref() != Ok("0"))
 }
 
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
