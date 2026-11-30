@@ -743,6 +743,73 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
     (base != 0).then(|| base + offset as usize)
 }
 
+/// Why [`beside_views`] gives no view of ours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoView {
+    /// The page is in no view of a section (private memory, or not known).
+    Private,
+    /// Shown at more than [`MOST_VIEWS`] addresses.
+    Many,
+    /// No view of ours of the whole section could be had, or the page is not
+    /// in one run of it.
+    NoWhole,
+    /// One of its views is not 64 KiB aligned, or shows only part of it.
+    Odd,
+}
+
+/// The most title views of one page [`beside_views`] gives.
+pub(crate) const MOST_VIEWS: usize = 8;
+
+/// Our own address of the 64 KiB page the title sees at `page` ([`beside`]),
+/// and every address the title sees it at, `page` included, in address
+/// order; each such view shows the whole 64 KiB page. While the caller holds
+/// `crate::watch::title_memory_reading`.
+pub(crate) fn beside_views(page: usize) -> Result<(usize, Vec<usize>), NoView> {
+    for asked in [false, true] {
+        {
+            let v = views();
+            let Some((&base, &(bytes, section, offset))) = v.views.range(..=page).next_back() else {
+                return Err(NoView::Private);
+            };
+            let within = page.wrapping_sub(base);
+            if within >= bytes || !within.is_multiple_of(K64) {
+                return Err(NoView::Private);
+            }
+            let offset = offset + within as u64;
+            let Some(all) = v.pages.get(&(section, offset)) else {
+                return Err(NoView::Private);
+            };
+            if all.len() > MOST_VIEWS {
+                return Err(NoView::Many);
+            }
+            // Each view holds the whole page where it says.
+            let whole_page = |at: usize| {
+                at.is_multiple_of(K64)
+                    && v.views
+                        .range(..=at)
+                        .next_back()
+                        .is_some_and(|(&b, &(n, s, o))| s == section && at >= b && at + K64 <= b + n && o + (at - b) as u64 == offset)
+            };
+            if !all.contains(&page) || !all.iter().all(|&at| whole_page(at)) {
+                return Err(NoView::Odd);
+            }
+            if let Some(whole) = v.whole.iter().find(|w| w.0 == section) {
+                if whole.1 == 0 {
+                    return Err(NoView::NoWhole);
+                }
+                let mut shown = all.clone();
+                shown.sort_unstable();
+                shown.dedup();
+                return Ok((whole.1 + offset as usize, shown));
+            }
+        }
+        if asked || beside(page, K64).is_none() {
+            return Err(NoView::NoWhole);
+        }
+    }
+    Err(NoView::NoWhole)
+}
+
 /// Our own address of the 64 KiB page the title sees at `page` ([`beside`]),
 /// and every address the title sees it at (0: no more); `None` if the page is
 /// in no view of a section, or in very many. While the caller holds

@@ -4682,35 +4682,52 @@ impl Shadow {
             .collect()
     }
 
-    /// The title memory within this copy's that another host copy holds too
-    /// (a title buffer inside it or around it with a copy of its own, a
-    /// window, a copy of a single view's bytes, memory in place): `(from,
-    /// to)`, in no order. What shaders write through this copy reaches those
-    /// only by way of title memory. `None` if one of the lists of copies is
-    /// in use just now (not waited for: what holds one may be waiting for
-    /// the caller, `crate::landread`'s thread).
-    pub(crate) fn others_over(&self) -> Option<Vec<(usize, usize)>> {
-        let (start, end) = (self.start, self.start + self.len);
+    /// The title memory within this copy's, and within each of `ranges`
+    /// (other addresses of the same pages, say), that another host copy
+    /// holds too (a title buffer inside it or around it with a copy of its
+    /// own, a window, a copy of a single view's bytes, memory in place), and
+    /// what of `ranges` this copy holds itself: `(from, to, kind)`, in no
+    /// order (kinds: [`OTHER_BUFFER`] and the next ones). What shaders write
+    /// through this copy reaches those only by way of title memory. `None`
+    /// if one of the lists of copies is in use just now (not waited for: what
+    /// holds one may be waiting for the caller, `crate::landread`'s thread).
+    pub(crate) fn others_meeting(&self, ranges: &[(usize, usize)]) -> Option<Vec<(usize, usize, u8)>> {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let lo = ranges.iter().map(|r| r.0).fold(start, usize::min);
+        let hi = ranges.iter().map(|r| r.1).fold(end, usize::max);
         let mut out = Vec::new();
-        let mut meet = |other: &Shadow| {
-            let (a, b) = (other.start.max(start), (other.start + other.len).min(end));
-            if other.id != self.id && a < b {
-                out.push((a as usize, b as usize));
+        for &(a, b) in ranges {
+            let (x, y) = (a.max(start), b.min(end));
+            if x < y {
+                out.push((x, y, OTHER_OWN));
+            }
+        }
+        let mut meet = |other: &Shadow, kind: u8| {
+            if other.id == self.id {
+                return;
+            }
+            let (os, oe) = (other.start as usize, (other.start + other.len) as usize);
+            let kind = if other.place.is_some() { OTHER_IN_PLACE } else { kind };
+            for &(a, b) in std::iter::once(&(start, end)).chain(ranges) {
+                let (x, y) = (os.max(a), oe.min(b));
+                if x < y {
+                    out.push((x, y, kind));
+                }
             }
         };
         {
             let buffers = BUFFERS.try_read().ok()?;
-            for entry in buffers.range(..(end, 0)).filter(|(_, e)| e.end > start) {
+            for entry in buffers.range(..(hi as u64, 0)).filter(|(_, e)| e.end > lo as u64) {
                 if let Some(other) = &entry.1.shadow {
-                    meet(other);
+                    meet(other, OTHER_BUFFER);
                 }
             }
         }
         for other in LOOSE.try_read().ok()?.values() {
-            meet(other);
+            meet(other, OTHER_LOOSE);
         }
         for (other, _) in EXACT.try_lock().ok()?.1.values() {
-            meet(other);
+            meet(other, OTHER_EXACT);
         }
         Some(out)
     }
@@ -5499,6 +5516,15 @@ mod land_tests {
         });
     }
 }
+
+/// Kinds of the other copies [`Shadow::others_meeting`] finds: a title
+/// buffer's, a loose one, an exact one, one in place, and the copy itself
+/// (over another of the ranges asked about).
+pub(crate) const OTHER_BUFFER: u8 = 0;
+pub(crate) const OTHER_LOOSE: u8 = 1;
+pub(crate) const OTHER_EXACT: u8 = 2;
+pub(crate) const OTHER_IN_PLACE: u8 = 3;
+pub(crate) const OTHER_OWN: u8 = 4;
 
 struct Entry {
     end: u64,
