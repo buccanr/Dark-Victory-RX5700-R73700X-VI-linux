@@ -99,6 +99,11 @@ wall-clock phases of the submitting thread; all phases add up to the frame):
 - The console audio decoder (Opus) ran inline on the busiest title thread;
   `VICTORY_APU_ASYNC` (now on by default, `=0` turns it off) decodes on a
   worker: about +1 FPS.
+- `VICTORY_LAND_READ_ONLY=1|trip` (off; after liam-mcelhaney122/VIctory-Drumroll):
+  GPU-written 64 KiB blocks the title has not touched for 30 frames stay on the
+  card behind a no-access tripwire (all views of a page together), and come back
+  on first touch. Safe in tests, 17 MB a frame not copied back, but no FPS gain:
+  the copy-back runs beside the frame, not in it.
 - Research notes behind these choices are kept outside the repository.
 
 ## Reference machine
