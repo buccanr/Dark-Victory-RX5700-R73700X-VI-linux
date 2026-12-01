@@ -630,6 +630,10 @@ pub(crate) const LIVE_UAV_SYNC: u32 = 2;
 /// (`crate::bvhprof`, with `VICTORY_BVH_PROFILE=1`). Timing them from the
 /// start hung the card at the first world load (2026-12-01).
 pub(crate) const LIVE_BVH_PROFILE: u32 = 4;
+/// Live word `allprof`: with it every compute dispatch is timed, not only
+/// the builder's (the ray-tracing passes cost ~110 ms once the structures
+/// are built, the builder itself ~8 ms).
+pub(crate) const LIVE_ALL_PROFILE: u32 = 8;
 
 /// Whether the live word of `flag` is in the file (read by [`live_skipped`]).
 pub(crate) fn live_flag(flag: u32) -> bool {
@@ -674,7 +678,8 @@ pub(crate) fn live_skipped(hashes: &[Option<String>; 2], indirect: bool) -> bool
             LIVE_INDIRECT.store(mode, Ordering::Relaxed);
             let flags = u32::from(words.contains(&"noargsrefresh")) * LIVE_NO_ARGS_REFRESH
                 | u32::from(words.contains(&"uavsync")) * LIVE_UAV_SYNC
-                | u32::from(words.contains(&"bvhprof")) * LIVE_BVH_PROFILE;
+                | u32::from(words.contains(&"bvhprof")) * LIVE_BVH_PROFILE
+                | u32::from(words.contains(&"allprof")) * LIVE_ALL_PROFILE;
             LIVE_FLAGS.store(flags, Ordering::Relaxed);
             let hashes: Vec<&str> = words.into_iter().filter(|w| w.len() == 16).collect();
             live.hashes = super::parse_skip_hashes(&hashes.join(","));

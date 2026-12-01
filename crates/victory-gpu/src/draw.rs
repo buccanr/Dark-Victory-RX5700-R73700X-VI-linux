@@ -3090,7 +3090,10 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
-        let timed = crate::pipeline::is_builder(self.pipeline as This).then(|| crate::bvhprof::begin(&list.list)).flatten();
+        let timed = (crate::pipeline::is_builder(self.pipeline as This)
+            || crate::pipeline::host::live_flag(crate::pipeline::host::LIVE_ALL_PROFILE))
+        .then(|| crate::bvhprof::begin(&list.list))
+        .flatten();
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         crate::bvhprof::end(&list.list, timed, &p.name);
@@ -4623,7 +4626,9 @@ impl State {
                 if kind == MESH {
                     self.mesh_scissor(list, true);
                 }
-                let timed = (kind == DISPATCH && call.alone && crate::pipeline::is_builder(self.pipeline as This))
+                let timed = (kind == DISPATCH
+                    && (call.alone && crate::pipeline::is_builder(self.pipeline as This)
+                        || crate::pipeline::host::live_flag(crate::pipeline::host::LIVE_ALL_PROFILE)))
                     .then(|| crate::bvhprof::begin(&list.list))
                     .flatten();
                 // SAFETY: an open list with everything set; the scratch buffer and

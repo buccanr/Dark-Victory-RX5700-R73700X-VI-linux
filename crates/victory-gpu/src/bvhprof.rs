@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 use crate::host::host;
 
-const PAIRS: u32 = 4096;
+const PAIRS: u32 = 16384;
 /// Frames before a pair is read: the card has run it by then.
 const SETTLE: u64 = 6;
 /// Frames summed per log line.
@@ -91,8 +91,9 @@ fn make() -> Option<Ring> {
 /// Before a builder dispatch: the pair it is timed with.
 pub(crate) fn begin(list: &ID3D12GraphicsCommandList) -> Option<u32> {
     // Only once the live word is written (after the load), one frame in 4.
+    use crate::pipeline::host::{LIVE_ALL_PROFILE, LIVE_BVH_PROFILE, live_flag};
     if !on()
-        || !crate::pipeline::host::live_flag(crate::pipeline::host::LIVE_BVH_PROFILE)
+        || !(live_flag(LIVE_BVH_PROFILE) || live_flag(LIVE_ALL_PROFILE))
         || !crate::frame::current().is_multiple_of(4)
     {
         return None;
@@ -169,7 +170,7 @@ pub(crate) fn end(list: &ID3D12GraphicsCommandList, pair: Option<u32>, stage: &s
             .join("; ");
         tracing::info!(
             stages = rows.len(),
-            "structure builder GPU time {:.1} ms/frame (VICTORY_BVH_PROFILE=1): {text}",
+            "profiled GPU time (builder, or all dispatches with allprof) {:.1} ms/frame (VICTORY_BVH_PROFILE=1): {text}",
             total as f64 / 1000.0 / frames
         );
     }
