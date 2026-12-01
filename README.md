@@ -23,20 +23,68 @@ shaders, which RDNA1 does not have. This fork runs each mesh program as a
 compute pass that writes its triangles to a fixed buffer and draws them with an
 ordinary vertex shader (the *mesh expansion*), so that geometry is drawn.
 
-## Status (30 November 2026)
+## Status (1 December 2026)
 
 | | |
 |---|---|
 | Boot, menus, intro, prologue, open world | Runs under Proton Experimental |
-| Frame rate | About **9–10 FPS** in the prison prologue, **5–9 FPS** in the open world (Series X profile, 1440p output, scene at 2/3 scale) |
+| Console profile | **Series S** is now the main profile (in a gamescope window); Series X still runs |
+| Frame rate | Series S: about **7–10 FPS** in the prison prologue. Series X: about 9–10 FPS in the prison, 5–9 FPS in the open world (1440p output, scene at 2/3 scale) |
 | Mesh-shader geometry | **Drawn** through the mesh expansion: ground, buildings, characters |
+| Series S stretched triangles | **Fixed** (1 December): the global-illumination probe tracer is dropped (see below) |
 | Faces, some doors and hair | Partly missing: 252 pixel shaders read per-vertex attributes, which needs host barycentrics |
 | RAM / VRAM | About 5 GB private bytes, steady; VRAM 7.2–7.4 GB of 7.8 GB; some textures stay missing under the caps |
-| Ray tracing, FSR 4, frame generation | Off (not supported on RDNA1) |
+| Ray tracing | Off by default; the console's structure builder runs with `VICTORY_BVH_BUILDER=1` (correct lighting, about 4 FPS on the RX 5700) |
+| FSR 4, frame generation | The title's FSR 4 runs on Series S; frame generation is not used |
 
 Branches: `main` holds everything tested (rendering work, CPU-side switches
 from `cpu-work` and `draw-cost`, all off by default unless noted). Experiments
 under test live on their own branches until a test run passes.
+
+## Series S: the stretched triangles (1 December 2026)
+
+On Series S only, big stretched triangles flickered between floors and ceilings.
+They are not geometry: they come from the title's global-illumination screen-probe
+tracer, `CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar`
+(compute shader `f22a76fcb967ee59`). It walks the ray-tracing structures with
+plain memory loads, and the console's structure builder is off by default
+(`VICTORY_BVH_BUILDER`), so it walks structures that were never built and its
+probes pick up garbage hits.
+
+- **Default fix**: drop that one pass. Put `f22a76fcb967ee59` in a file and point
+  `VICTORY_MESH_SKIP_FILE` at it. The ambient stand-in (`VICTORY_AMBIENT`) gives
+  the indirect light; shadows are softer, the frame rate is unchanged.
+- **Emulated ray tracing instead**: `VICTORY_BVH_BUILDER=1` builds the structures.
+  The lighting is the title's own and correct, but the RX 5700 has no ray-tracing
+  hardware: about 4 FPS instead of 7–8. The builder itself costs only 6–8 ms of GPU
+  a frame; the rest is the ray passes walking real structures. A new light shows
+  the triangles for one frame (its pages arrive a frame late).
+  `VICTORY_BVH_EVERY=N` (builder one frame in N) does not work: part of the
+  structures is rebuilt every frame.
+
+How it was found, and tools that stay in the tree (all off by default, diagnostics):
+
+- `VICTORY_MESH_SKIP_FILE=<file>`: 16-digit shader hashes, read again every
+  second while the title runs; matching expanded mesh draws and shaders that read
+  memory by address are dropped. The words `direct` / `indirect` drop all expanded
+  mesh draws of that kind. This allowed bisecting without reloading: several
+  skip sets crashed the cinematic-to-prison load when applied from the start.
+- `VICTORY_CARD_SKIP_FILE=<file>` (title buffers kept off the card, by start
+  address or `lo..hi`), `VICTORY_BY_ADDRESS=0` (no copies of memory read by
+  address; this drops every draw that needs them).
+- `VICTORY_BVH_MISS=1` (from ITzNomadic/VIctory: the BVH node test always
+  misses; it did not help here because the tracer reads nodes with plain loads),
+  `VICTORY_BVH_PROFILE=1` (GPU time per builder stage, enabled by the live word
+  `bvhprof` once the game has loaded: timing it from the start hung the GPU).
+- `VICTORY_MESH_COUNTS=1`: the mesh expansion honours the vertex and primitive
+  counts each program asks for at run time (`GS_ALLOC_REQ`), as the console's
+  hardware does. Correct, but it was not the cause.
+- Ruled out on the way: mesh batching, barycentrics, the Series S-only `PORT_*`
+  switches, the `--safe` profile, the title's FSR 4, the indirect argument path,
+  and the write accounting of card copies.
+
+Series S also uses `VICTORY_TEXTURE_BUDGET_MB=2200` here (fewer textures
+refused for room at the same frame rate).
 
 ## Rendering work on RDNA1
 
@@ -99,6 +147,12 @@ wall-clock phases of the submitting thread; all phases add up to the frame):
 - The console audio decoder (Opus) ran inline on the busiest title thread;
   `VICTORY_APU_ASYNC` (now on by default, `=0` turns it off) decodes on a
   worker: about +1 FPS.
+- From upstream Dark VIctory (1 December, off by default): `VICTORY_DROP_NOOP`
+  (refresh spans that copy nothing are dropped before the write-watch ask),
+  `VICTORY_AHEAD_SMALL` (merged asks capped at the gap), `VICTORY_TEXTURE_SMOOTH`
+  (at most `VICTORY_TEXTURE_KERNEL_MB` of kernel texture reads a frame). Not yet
+  measured here. `VICTORY_ASK_SKIP_REFUSED=1` skips the ~220 write-watch asks a
+  frame the kernel refuses: safe, but they cost only ~12 µs each.
 - `VICTORY_LAND_READ_ONLY=1|trip` (off; after liam-mcelhaney122/VIctory-Drumroll):
   GPU-written 64 KiB blocks the title has not touched for 30 frames stay on the
   card behind a no-access tripwire (all views of a page together), and come back
@@ -116,7 +170,7 @@ wall-clock phases of the submitting thread; all phases add up to the frame):
 | GPU | AMD Radeon RX 5700, 8 GB, RDNA1 (RADV), Resizable BAR on, 150 W power limit |
 | RAM | 32 GB (up to 24 GB for the game) |
 | Output | 1920×1080 monitor; the title presents 2560×1440 with `VICTORY_OUTPUT=1440p` |
-| Console profile | Xbox Series X (Series S runs in a gamescope window, with texture and lighting glitches; under bare sway it faulted the compositor) |
+| Console profile | Xbox Series S in a gamescope window (`gamescope -W 2560 -H 1440`, without `-f`; under bare sway it faulted the compositor). Series X also runs |
 
 ## Linux and RDNA1 changes
 
@@ -214,6 +268,10 @@ Settings used on the reference machine:
 | `VICTORY_CARD_BUFFERS_MB` | `768` | halves the copy-back time (8–10 FPS) |
 | `VICTORY_TEXTURE_ROOM_PERCENT` / `VICTORY_TEXTURE_BUDGET_MB` | `78` / `1700` | keeps VRAM under 8 GB on a first visit to a scene |
 | `VICTORY_MEMORY_CARD_MB` | `512` | VRAM room |
+| `VICTORY_MESH_SKIP_FILE` (Series S) | a file holding `f22a76fcb967ee59` | no stretched triangles (see above) |
+| `VICTORY_TEXTURE_BUDGET_MB` (Series S) | `2200` | more textures, same frame rate |
+
+`VICTORY_OUTPUT` / `VICTORY_RENDER_SCALE` are for the Series X profile only.
 
 Also set the kernel parameter `amdgpu.lockup_timeout=10000`, so that a GPU hang is
 less likely to take the desktop down with it. Keep vkd3d breadcrumbs
@@ -391,7 +449,9 @@ and authorship remain acknowledged.
   and memory-admission work adapted for the Dark experiments.
 - **[ITzNomadic/VIctory](https://github.com/ITzNomadic/VIctory)** and
   **[DanShag/deVIant](https://github.com/DanShag/deVIant)**: the portable mesh
-  expansion ported here.
+  expansion ported here, and the BVH miss switch.
+- **[vktory6/VKtory](https://github.com/vktory6/VKtory)**: its notes on the
+  ray-traced passes helped name the culprit.
 - **[cyberclanker/victory-rhi](https://github.com/cyberclanker/victory-rhi)**:
   passed barycentrics and the render-scale patch.
 - **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**
