@@ -6,6 +6,7 @@
 mod census;
 mod inspect;
 mod output_scale;
+mod upscaler;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
