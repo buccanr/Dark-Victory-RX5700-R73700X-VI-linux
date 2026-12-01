@@ -74,6 +74,7 @@ fn build() -> [u8; 32] {
             "VICTORY_STRICT_JOINS",
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_MESH_COUNTS",
+            "VICTORY_BVH_MISS",
             "VICTORY_MESH_LAUNCH",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
