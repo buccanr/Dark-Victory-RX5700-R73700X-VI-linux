@@ -594,6 +594,58 @@ pub(crate) struct MeshDraw {
     pub(crate) srv: u32,
     pub(crate) group_bytes: u32,
     pub(crate) group_vertices: u32,
+    /// The mesh and pixel shaders' hashes ([`live_skipped`]).
+    pub(crate) hashes: [Option<String>; 2],
+}
+
+/// Whether the draws of an expanded mesh pipeline with `hashes` are skipped
+/// now: their mesh or pixel shader is named in the file
+/// `VICTORY_MESH_SKIP_FILE` (16-digit hashes, one a line or comma
+/// separated), read again when it changes, at most once a second. Unlike
+/// `VICTORY_MESH_EXPANSION_SKIP` (decided when the pipeline is made) it can
+/// change while the title runs: a bisection of which shader draws something
+/// without loading again, and without skipping across a load the title
+/// cannot do without those draws (the out-of-memory kills and device losses
+/// at the cinematic -> prison load, 2026-12-01).
+pub(crate) fn live_skipped(hashes: &[Option<String>; 2]) -> bool {
+    use std::sync::atomic::Ordering;
+    use std::sync::{Mutex, OnceLock};
+    struct Live {
+        path: Option<std::path::PathBuf>,
+        checked: Option<std::time::Instant>,
+        modified: Option<std::time::SystemTime>,
+        hashes: Vec<String>,
+    }
+    static LIVE: OnceLock<Mutex<Live>> = OnceLock::new();
+    static ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    if !ANY.load(Ordering::Relaxed) {
+        return false;
+    }
+    let live = LIVE.get_or_init(|| {
+        let path = std::env::var_os("VICTORY_MESH_SKIP_FILE").map(std::path::PathBuf::from);
+        if path.is_none() {
+            ANY.store(false, Ordering::Relaxed);
+        }
+        Mutex::new(Live { path, checked: None, modified: None, hashes: Vec::new() })
+    });
+    let mut live = live.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(path) = live.path.clone() else { return false };
+    let now = std::time::Instant::now();
+    if live.checked.is_none_or(|t| now.duration_since(t).as_secs() >= 1) {
+        live.checked = Some(now);
+        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if modified != live.modified {
+            live.modified = modified;
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            live.hashes = super::parse_skip_hashes(&text.replace(['\n', '\r', ' '], ","));
+            tracing::warn!(
+                skipped = live.hashes.len(),
+                first = ?live.hashes.first(),
+                "live mesh skip: the expanded mesh draws of these shaders are skipped from now on (VICTORY_MESH_SKIP_FILE)"
+            );
+        }
+    }
+    hashes.iter().flatten().any(|h| live.hashes.iter().any(|x| x == h))
 }
 
 fn bytecode(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
@@ -746,6 +798,7 @@ fn expanded_mesh_pipeline(
             srv,
             group_bytes: m.bytes_per_group,
             group_vertices: m.vertices_per_group,
+            hashes: [Some(mesh.hash.clone()), pixel.map(|p| p.hash.clone())],
         })),
         state,
     })

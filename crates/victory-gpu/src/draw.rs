@@ -3455,6 +3455,9 @@ impl State {
         work: Result<u32, u64>,
     ) -> bool {
         use crate::mesh_expansion as me;
+        if crate::pipeline::host::live_skipped(&m.hashes) {
+            return false;
+        }
         let mut slot = self.mesh_slot.take();
         let ran = (|| {
             let slot = me::slot(list, &mut slot)?;
