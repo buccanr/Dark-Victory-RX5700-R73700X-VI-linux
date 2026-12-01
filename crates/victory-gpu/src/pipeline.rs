@@ -409,6 +409,17 @@ pub(crate) fn builder_runs() -> bool {
     if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
         return false;
     }
+    // `VICTORY_BVH_EVERY=N`: the builder runs one frame in N (all its
+    // stages that frame, none the others; the structures stay as last built
+    // in between). It costs ~110 ms of the card a frame on an RX 5700 when it
+    // runs every frame (2026-12-01).
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_BVH_EVERY").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1).max(1)
+    });
+    if every > 1 && crate::frame::current() % every != 0 {
+        return false;
+    }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
     if b.off == b.pipelines.len() || crate::frame::current() < b.rests {
         return false;
