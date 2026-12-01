@@ -1830,6 +1830,9 @@ impl State {
     /// mesh draw state as a host compute pass.
     fn bind_from(&mut self, list: &HostList, p: &HostPipeline, compute: bool, title_compute: bool) -> bool {
         let l = &list.list;
+        if title_compute && p.stages.iter().any(|s| crate::pipeline::host::live_compute_skipped(&s.shader.hash)) {
+            return false;
+        }
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, title_compute);
         if crate::host::walls_trace() {

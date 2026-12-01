@@ -641,6 +641,21 @@ pub(crate) fn live_flag(flag: u32) -> bool {
 }
 
 pub(crate) fn live_skipped(hashes: &[Option<String>; 2], indirect: bool) -> bool {
+    live_check(hashes, Some(indirect))
+}
+
+/// Whether a title compute dispatch of shader `hash` is dropped now: its
+/// hash is in the live skip file (`VICTORY_MESH_SKIP_FILE`, with
+/// `VICTORY_LIVE_COMPUTE=1`). The words `direct` / `indirect` do not apply.
+/// To find which passes feed a drawn thing (the face blendshapes, 2026-12-01)
+/// without loading again.
+pub(crate) fn live_compute_skipped(hash: &str) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIVE_COMPUTE").is_some_and(|v| v == "1"))
+        && live_check(&[Some(hash.to_owned()), None], None)
+}
+
+fn live_check(hashes: &[Option<String>; 2], indirect: Option<bool>) -> bool {
     use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     struct Live {
@@ -694,7 +709,7 @@ pub(crate) fn live_skipped(hashes: &[Option<String>; 2], indirect: bool) -> bool
             );
         }
     }
-    live.kinds[usize::from(indirect)] || hashes.iter().flatten().any(|h| live.hashes.iter().any(|x| x == h))
+    indirect.is_some_and(|i| live.kinds[usize::from(i)]) || hashes.iter().flatten().any(|h| live.hashes.iter().any(|x| x == h))
 }
 
 fn bytecode(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
