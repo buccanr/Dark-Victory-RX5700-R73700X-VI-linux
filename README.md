@@ -115,7 +115,7 @@ wall-clock phases of the submitting thread; all phases add up to the frame):
 | CPU | AMD Ryzen 7 3700X, 16 logical processors |
 | GPU | AMD Radeon RX 5700, 8 GB, RDNA1 (RADV), Resizable BAR on, 150 W power limit |
 | RAM | 32 GB (up to 24 GB for the game) |
-| Output | 1920×1080 monitor; the title presents 2560×1440 with `VICTORY_OUTPUT=1440p` |
+| Output | 2560×1440 monitor; the title presents 2560×1440 with `VICTORY_OUTPUT=1440p` |
 | Console profile | Xbox Series X (Series S runs in a gamescope window, with texture and lighting glitches; under bare sway it faulted the compositor) |
 
 ## Linux and RDNA1 changes
