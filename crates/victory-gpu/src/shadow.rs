@@ -6080,6 +6080,13 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    // `VICTORY_BY_ADDRESS=0`: none of these copies, as with
+    // `VICTORY_CARD_BUFFERS=0` but the title buffers' card copies kept (which
+    // half of that switch removes the Series S stretched triangles).
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_BY_ADDRESS").is_none_or(|v| v != "0")) {
+        return None;
+    }
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
