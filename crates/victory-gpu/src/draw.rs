@@ -3090,8 +3090,10 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        let timed = crate::pipeline::is_builder(self.pipeline as This).then(|| crate::bvhprof::begin(&list.list)).flatten();
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        crate::bvhprof::end(&list.list, timed, &p.name);
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -4621,6 +4623,9 @@ impl State {
                 if kind == MESH {
                     self.mesh_scissor(list, true);
                 }
+                let timed = (kind == DISPATCH && call.alone && crate::pipeline::is_builder(self.pipeline as This))
+                    .then(|| crate::bvhprof::begin(&list.list))
+                    .flatten();
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
                 unsafe {
@@ -4633,6 +4638,7 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                crate::bvhprof::end(&list.list, timed, &p.name);
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }
