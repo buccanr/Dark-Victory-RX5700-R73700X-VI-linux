@@ -1919,6 +1919,29 @@ impl State {
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
+                // Named once per shader; dropped while its hash is in the
+                // live skip file (`VICTORY_MESH_SKIP_FILE`): which of these
+                // makes the Series S stretched triangles (they go with
+                // `VICTORY_BY_ADDRESS=0`, which drops them all).
+                {
+                    static NAMED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+                    if !named.iter().any(|h| *h == stage.shader.hash) {
+                        named.push(stage.shader.hash.clone());
+                        tracing::warn!(
+                            n = named.len(),
+                            stage = stage.shader.stage,
+                            hash = %stage.shader.hash,
+                            compute = title_compute,
+                            builder = crate::pipeline::is_builder(self.pipeline as This),
+                            pipeline = %p.name,
+                            "by-address shader"
+                        );
+                    }
+                }
+                if crate::pipeline::host::live_skipped(&[Some(stage.shader.hash.clone()), None], false) {
+                    return false;
+                }
                 // Only through a store by address: what it stores through
                 // views is declared with them.
                 let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
