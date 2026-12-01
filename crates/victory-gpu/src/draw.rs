@@ -4359,9 +4359,18 @@ impl State {
                 why("expanded mesh: only one 4-byte aligned record without a count runs");
                 return false;
             }
-            args.refresh(list, arguments, len);
+            // The live checks run before `draw_expanded`'s: read the file now.
+            let _ = crate::pipeline::host::live_skipped(&m.hashes, true);
+            if !crate::pipeline::host::live_flag(crate::pipeline::host::LIVE_NO_ARGS_REFRESH) {
+                args.refresh(list, arguments, len);
+            }
             list.keep(&args.buffer);
             unsettle_indirect(list);
+            if crate::pipeline::host::live_flag(crate::pipeline::host::LIVE_UAV_SYNC) {
+                let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+                // SAFETY: an open list; the barrier names no resource.
+                unsafe { list.list.ResourceBarrier(&[barrier]) };
+            }
             // SAFETY: a live buffer kept by this recording.
             let source = unsafe { args.buffer.GetGPUVirtualAddress() } + args.offset(arguments);
             if !self.draw_expanded(list, p, m, Err(source)) {

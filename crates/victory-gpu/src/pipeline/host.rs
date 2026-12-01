@@ -619,6 +619,19 @@ pub(crate) fn live_indirect_mode() -> u32 {
     LIVE_INDIRECT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static LIVE_FLAGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Live word `noargsrefresh`: an indirect expanded draw keeps the host copy
+/// of the title's record as the GPU left it (no refresh from title memory).
+pub(crate) const LIVE_NO_ARGS_REFRESH: u32 = 1;
+/// Live word `uavsync`: a barrier on all unordered writes before an
+/// indirect expanded draw (the title's culling pass done before we read).
+pub(crate) const LIVE_UAV_SYNC: u32 = 2;
+
+/// Whether the live word of `flag` is in the file (read by [`live_skipped`]).
+pub(crate) fn live_flag(flag: u32) -> bool {
+    LIVE_FLAGS.load(std::sync::atomic::Ordering::Relaxed) & flag != 0
+}
+
 pub(crate) fn live_skipped(hashes: &[Option<String>; 2], indirect: bool) -> bool {
     use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
@@ -655,6 +668,9 @@ pub(crate) fn live_skipped(hashes: &[Option<String>; 2], indirect: bool) -> bool
             live.kinds = ["direct", "indirect"].map(|k| words.contains(&k));
             let mode = if words.contains(&"flat") { 1 } else if words.contains(&"xonly") { 2 } else { 0 };
             LIVE_INDIRECT.store(mode, Ordering::Relaxed);
+            let flags = u32::from(words.contains(&"noargsrefresh")) * LIVE_NO_ARGS_REFRESH
+                | u32::from(words.contains(&"uavsync")) * LIVE_UAV_SYNC;
+            LIVE_FLAGS.store(flags, Ordering::Relaxed);
             let hashes: Vec<&str> = words.into_iter().filter(|w| w.len() == 16).collect();
             live.hashes = super::parse_skip_hashes(&hashes.join(","));
             tracing::warn!(
@@ -662,6 +678,7 @@ pub(crate) fn live_skipped(hashes: &[Option<String>; 2], indirect: bool) -> bool
                 direct = live.kinds[0],
                 indirect = live.kinds[1],
                 indirect_mode = live_indirect_mode(),
+                flags = LIVE_FLAGS.load(Ordering::Relaxed),
                 first = ?live.hashes.first(),
                 "live mesh skip: the expanded mesh draws of these shaders are skipped from now on (VICTORY_MESH_SKIP_FILE)"
             );
