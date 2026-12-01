@@ -4847,6 +4847,17 @@ impl<'a> Lower<'a> {
         let base = layout.group_base(&mut self.s, group);
         self.expansion_base = Some(base);
         let lane = self.mesh_thread();
+        if layout.head != 0 {
+            // No counts until the program's allocation request writes them
+            // (lane 0 here; the request comes later in program order).
+            let zero = self.s.m.i32(0);
+            let first = self.s.m.cmp(self.cur, pred::EQ, lane, zero);
+            let guarded = self.begin_guarded(Some(first));
+            let header = layout.header_at(base);
+            let none = self.s.m.i32(super::mesh_expand::NO_COUNTS);
+            write(&mut self.s, self.cur, header, none);
+            self.end_guarded(guarded, &[]);
+        }
         for (is_vertex, count) in [(false, layout.primitives), (true, layout.vertices)] {
             let culled = self.s.m.i32(CULLED);
             for start in (0..count).step_by(threads as usize) {
@@ -4870,6 +4881,22 @@ impl<'a> Lower<'a> {
                 self.end_guarded(guarded, &[]);
             }
         }
+    }
+
+    /// Mesh expansion: the counts of an allocation request (m0 = vertices |
+    /// primitives << 12), which the console's hardware drops exports past,
+    /// kept in the group record's header for the drawing vertex shader
+    /// (`mesh_expand::honour_counts`).
+    fn expansion_counts(&mut self, inst: &Inst) -> Result<(), Why> {
+        let layout = self.expansion.expect("guarded by the caller");
+        let m0 = inst.read(Reg::S(crate::ir::M0)).ok_or("an allocation request without m0")?;
+        let Val::I32(counts) = self.get(m0)? else {
+            return Err("an allocation request whose m0 is no number");
+        };
+        let base = self.expansion_base.expect("the expansion prologue ran");
+        let header = layout.header_at(base);
+        super::mesh_expand::write(&mut self.s, self.cur, header, counts);
+        Ok(())
     }
 
     fn mesh_thread(&mut self) -> V {
@@ -5566,6 +5593,13 @@ impl<'a> Lower<'a> {
                 self.s
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
                 Ok(())
+            }
+            Fields::Sopp { imm }
+                if name == "s_sendmsg"
+                    && imm & 0xF == GS_ALLOC_REQ
+                    && self.expansion.is_some_and(|l| l.head != 0) =>
+            {
+                self.expansion_counts(inst)
             }
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),

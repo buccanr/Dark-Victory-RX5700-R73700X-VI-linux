@@ -13,6 +13,26 @@ use crate::native::{HwStage, StageIo};
 /// The compute UAV and the raster vertex SRV in the translator's root space.
 pub const SLOT_MESH_DATA: u8 = 251;
 pub(super) const CULLED: u32 = 1 << 31;
+/// A group record's header before its allocation request writes it: no
+/// counts known, every declared slot taken as it is.
+pub(super) const NO_COUNTS: u32 = u32::MAX;
+
+/// Whether the expansion honours the counts the program asks for at run
+/// time (`VICTORY_MESH_COUNTS=1`; part of the shader cache key).
+///
+/// The console's mesh stage sends its vertex and primitive counts with one
+/// lane's `s_sendmsg` GS_ALLOC_REQ (m0 = vertices | primitives << 12) and
+/// the hardware drops what lanes past them export. The expansion drew every
+/// declared slot a lane exported, so a program that exports from all lanes
+/// and leans on that drop had its extra primitives drawn: long triangles
+/// from real corners to whatever the lanes past the count held (the Series S
+/// stretched slabs, 2026-12-01). With the switch each group record starts
+/// with a header word the request fills in, and the drawing vertex shader
+/// culls primitives past the primitive count and corners past the vertex
+/// count.
+pub(super) fn honour_counts() -> bool {
+    std::env::var_os("VICTORY_MESH_COUNTS").is_some_and(|v| v == "1")
+}
 const CLIP_VECTOR_0: u32 = 1 << 22;
 
 pub struct MeshExpansion {
@@ -29,6 +49,9 @@ pub(super) struct Layout {
     pub primitives: u32,
     pub clip_columns: u8,
     vertex_stride: u32,
+    /// Bytes before the primitives: 4 with a counts header
+    /// ([`honour_counts`]), else 0.
+    pub head: u32,
 }
 
 impl Layout {
@@ -83,8 +106,10 @@ impl Layout {
         };
         let rows = outputs.iter().filter_map(|e| e.row).max().unwrap_or(0) + 1;
         let vertex_stride = (1 + u32::from(clip_columns != 0)) * 4 + rows * 16;
+        let head = if honour_counts() { 4 } else { 0 };
         Ok(Self {
-            bytes_per_group: mesh.max_primitives * 4 + mesh.max_vertices * vertex_stride,
+            head,
+            bytes_per_group: head + mesh.max_primitives * 4 + mesh.max_vertices * vertex_stride,
             vertices: mesh.max_vertices,
             primitives: mesh.max_primitives,
             clip_columns,
@@ -98,7 +123,12 @@ impl Layout {
     }
 
     pub(super) fn primitive_at(self, s: &mut Shader, block: usize, base: V, primitive: V) -> V {
-        offset(s, block, base, primitive, 4, 0)
+        offset(s, block, base, primitive, 4, self.head)
+    }
+
+    /// The group's counts header ([`honour_counts`]); only with `head`.
+    pub(super) fn header_at(self, base: V) -> V {
+        base
     }
 
     /// The first dword is zero until this invocation exports all of position.
@@ -109,7 +139,7 @@ impl Layout {
             base,
             vertex,
             self.vertex_stride,
-            self.primitives * 4,
+            self.head + self.primitives * 4,
         )
     }
 
@@ -223,9 +253,30 @@ pub(super) fn vertex_shader(layout: Layout, outputs: Vec<SigElement>, passed: bo
     let packed = read(&mut s, b, primitive_at);
     let zero = s.m.i32(0);
     let one_f = s.m.i32(1f32.to_bits());
-    let limit = s.m.i32(layout.vertices);
+    let mut limit = s.m.i32(layout.vertices);
     let mask = s.m.i32(0x1ff);
-    let prim_ok = s.m.cmp(b, pred::SGE, packed, zero);
+    let mut prim_ok = s.m.cmp(b, pred::SGE, packed, zero);
+    if layout.head != 0 {
+        // The counts the program asked for (`NO_COUNTS` while none came):
+        // primitives past its primitive count and corners past its vertex
+        // count are not drawn, as the console's hardware drops them.
+        let header = layout.header_at(base);
+        let counts = read(&mut s, b, header);
+        let none = s.m.i32(NO_COUNTS);
+        let known = s.m.cmp(b, pred::NE, counts, none);
+        let twelve_bits = s.m.i32(0xfff);
+        let vertices = s.m.bin(b, Bin::And, counts, twelve_bits);
+        let twelve = s.m.i32(12);
+        let primitives = s.m.bin(b, Bin::LShr, counts, twelve);
+        let primitives = s.m.bin(b, Bin::And, primitives, twelve_bits);
+        let inside = s.m.cmp(b, pred::IULT, primitive, primitives);
+        let not_known = s.m.cmp(b, pred::EQ, counts, none);
+        let inside = s.m.bin(b, Bin::Or, inside, not_known);
+        prim_ok = s.m.bin(b, Bin::And, prim_ok, inside);
+        let fewer = s.m.cmp(b, pred::IULT, vertices, limit);
+        let fewer = s.m.bin(b, Bin::And, fewer, known);
+        limit = s.m.select(b, fewer, vertices, limit);
+    }
 
     let check_corners = s.m.new_block();
     let emit_valid = s.m.new_block();
