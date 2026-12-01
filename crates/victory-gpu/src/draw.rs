@@ -1919,6 +1919,29 @@ impl State {
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
+                // Named once per shader; dropped while its hash is in the
+                // live skip file (`VICTORY_MESH_SKIP_FILE`): which of these
+                // makes the Series S stretched triangles (they go with
+                // `VICTORY_BY_ADDRESS=0`, which drops them all).
+                {
+                    static NAMED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+                    if !named.iter().any(|h| *h == stage.shader.hash) {
+                        named.push(stage.shader.hash.clone());
+                        tracing::warn!(
+                            n = named.len(),
+                            stage = stage.shader.stage,
+                            hash = %stage.shader.hash,
+                            compute = title_compute,
+                            builder = crate::pipeline::is_builder(self.pipeline as This),
+                            pipeline = %p.name,
+                            "by-address shader"
+                        );
+                    }
+                }
+                if crate::pipeline::host::live_skipped(&[Some(stage.shader.hash.clone()), None], false) {
+                    return false;
+                }
                 // Only through a store by address: what it stores through
                 // views is declared with them.
                 let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
@@ -3067,8 +3090,13 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        let timed = (crate::pipeline::is_builder(self.pipeline as This)
+            || crate::pipeline::host::live_flag(crate::pipeline::host::LIVE_ALL_PROFILE))
+        .then(|| crate::bvhprof::begin(&list.list))
+        .flatten();
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        crate::bvhprof::end(&list.list, timed, &p.name);
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -3455,6 +3483,9 @@ impl State {
         work: Result<u32, u64>,
     ) -> bool {
         use crate::mesh_expansion as me;
+        if crate::pipeline::host::live_skipped(&m.hashes, work.is_err()) {
+            return false;
+        }
         let mut slot = self.mesh_slot.take();
         let ran = (|| {
             let slot = me::slot(list, &mut slot)?;
@@ -4356,9 +4387,18 @@ impl State {
                 why("expanded mesh: only one 4-byte aligned record without a count runs");
                 return false;
             }
-            args.refresh(list, arguments, len);
+            // The live checks run before `draw_expanded`'s: read the file now.
+            let _ = crate::pipeline::host::live_skipped(&m.hashes, true);
+            if !crate::pipeline::host::live_flag(crate::pipeline::host::LIVE_NO_ARGS_REFRESH) {
+                args.refresh(list, arguments, len);
+            }
             list.keep(&args.buffer);
             unsettle_indirect(list);
+            if crate::pipeline::host::live_flag(crate::pipeline::host::LIVE_UAV_SYNC) {
+                let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+                // SAFETY: an open list; the barrier names no resource.
+                unsafe { list.list.ResourceBarrier(&[barrier]) };
+            }
             // SAFETY: a live buffer kept by this recording.
             let source = unsafe { args.buffer.GetGPUVirtualAddress() } + args.offset(arguments);
             if !self.draw_expanded(list, p, m, Err(source)) {
@@ -4586,6 +4626,11 @@ impl State {
                 if kind == MESH {
                     self.mesh_scissor(list, true);
                 }
+                let timed = (kind == DISPATCH
+                    && (call.alone && crate::pipeline::is_builder(self.pipeline as This)
+                        || crate::pipeline::host::live_flag(crate::pipeline::host::LIVE_ALL_PROFILE)))
+                    .then(|| crate::bvhprof::begin(&list.list))
+                    .flatten();
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
                 unsafe {
@@ -4598,6 +4643,7 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                crate::bvhprof::end(&list.list, timed, &p.name);
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }

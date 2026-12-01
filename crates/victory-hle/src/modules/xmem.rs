@@ -67,6 +67,18 @@ const GRAPHICS: u64 = 3;
 const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
+/// The console's protection bits of GPU access (`PAGE_GRAPHICS_*`, 0x800 to
+/// 0x40000).
+const GRAPHICS_PROTECTION: u32 = 0x7_f800;
+
+/// Whether memory the title asks for with XMem flags `flags` and protection
+/// `protect` can never be reached by the card: the flags' low two bits say
+/// `XMEM_CPU` (1; `XMEM_GRAPHICS` is 3, `XMEM_GRAPHICS_32BIT_ADDRESS` 7) and
+/// no GPU protection bit is asked (GPU protection is only allowed on memory
+/// allocated as graphics memory). Ported from VIctory-Drumroll 5033598.
+fn processor_only(flags: u64, protect: u32) -> bool {
+    flags & GRAPHICS == 1 && protect & GRAPHICS_PROTECTION == 0
+}
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
@@ -119,6 +131,8 @@ pub extern "system" fn XMemVirtualAlloc(
         }
         protect = PAGE_NOACCESS;
     }
+    let cpu_only = processor_only(flags, asked);
+    let unwatched = cpu_only && kind & MEM_WRITE_WATCH == 0 && victory_gpu::unwatched_cpu_mode() == 1;
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
@@ -133,7 +147,10 @@ pub extern "system" fn XMemVirtualAlloc(
         // The GPU side copies only the pages the title wrote since its last
         // copy (`victory_gpu`, decision 0007); placeholders cannot be
         // watched (their physical-page views are copied whole).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        // `VICTORY_UNWATCHED_CPU=1`: processor-only memory is not watched
+        // (unless the title asked for the watch itself); an asking of it is
+        // answered "every page written" (`victory_gpu::watchclass`).
+        if kind & MEM_RESERVE_PLACEHOLDER == 0 && !unwatched {
             kind |= MEM_WRITE_WATCH;
         }
     }
@@ -179,6 +196,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    if !at.is_null() && constrained && kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        victory_gpu::title_memory_class(at as usize, size, cpu_only, kind & MEM_WRITE_WATCH == 0);
     }
     if port_on() && !at.is_null() && constrained && kind == 0x42000 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
@@ -1845,6 +1865,31 @@ fn commit_limit_message(
     message
 }
 
+/// Counts a partial unmap of a multi-page view, which [`unmap`] does by
+/// unmapping the whole view and mapping the `kept` bytes again: a title
+/// write to those bytes in between is lost (VKtory #110 found it, 5 of 50 in
+/// a strict test). Logged every 5 s while it happens, so a run says whether
+/// porting VKtory's one-view-per-page fix is worth it.
+fn note_split(kept: usize) {
+    static SPLITS: AtomicU64 = AtomicU64::new(0);
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    SPLITS.fetch_add(1, Ordering::Relaxed);
+    KEPT.fetch_add(kept as u64, Ordering::Relaxed);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let since = *last.get_or_insert(now);
+    if now.duration_since(since).as_secs() >= 5 || SPLITS.load(Ordering::Relaxed) == 1 {
+        *last = Some(now);
+        tracing::info!(
+            splits = SPLITS.swap(0, Ordering::Relaxed),
+            kept_mb = KEPT.swap(0, Ordering::Relaxed) as f64 / 1048576.0,
+            "xmem: partial unmaps of multi-page views since the last line (the kept part is unmapped and mapped again; \
+             a title write there in between is lost)"
+        );
+    }
+}
+
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it.
 fn unmap(physical: &mut Physical, base: usize, len: usize) {
@@ -1875,6 +1920,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
             victory_gpu::title_memory_splitting(at, size);
+            note_split(size - (end.min(at + size) - base.max(at)));
         }
         victory_gpu::title_memory_unmapping(at, size);
         // SAFETY: a view we mapped; it becomes a placeholder again.
@@ -1993,6 +2039,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
+    }
+    if kind & MEM_RELEASE != 0 && kind & MEM_PRESERVE_PLACEHOLDER == 0 {
+        victory_gpu::title_memory_released(address as usize);
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }

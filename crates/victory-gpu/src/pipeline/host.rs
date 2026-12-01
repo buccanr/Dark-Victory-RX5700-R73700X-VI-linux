@@ -594,6 +594,107 @@ pub(crate) struct MeshDraw {
     pub(crate) srv: u32,
     pub(crate) group_bytes: u32,
     pub(crate) group_vertices: u32,
+    /// The mesh and pixel shaders' hashes ([`live_skipped`]).
+    pub(crate) hashes: [Option<String>; 2],
+}
+
+/// Whether the draws of an expanded mesh pipeline with `hashes` are skipped
+/// now: their mesh or pixel shader is named in the file
+/// `VICTORY_MESH_SKIP_FILE` (16-digit hashes, one a line or comma
+/// separated), read again when it changes, at most once a second. Unlike
+/// `VICTORY_MESH_EXPANSION_SKIP` (decided when the pipeline is made) it can
+/// change while the title runs: a bisection of which shader draws something
+/// without loading again, and without skipping across a load the title
+/// cannot do without those draws (the out-of-memory kills and device losses
+/// at the cinematic -> prison load, 2026-12-01).
+/// The words `direct` and `indirect` in the file skip all expanded draws of
+/// that kind (the title's group count given on the CPU, or read by the GPU
+/// from the title's indirect record).
+static LIVE_INDIRECT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// How the indirect expanded draws read the title's record, from the live
+/// file's words (`flat`: x * y * z groups along x, `xonly`: x alone; neither:
+/// x, y, z as they are). Read with [`live_skipped`], which runs first.
+pub(crate) fn live_indirect_mode() -> u32 {
+    LIVE_INDIRECT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static LIVE_FLAGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Live word `noargsrefresh`: an indirect expanded draw keeps the host copy
+/// of the title's record as the GPU left it (no refresh from title memory).
+pub(crate) const LIVE_NO_ARGS_REFRESH: u32 = 1;
+/// Live word `uavsync`: a barrier on all unordered writes before an
+/// indirect expanded draw (the title's culling pass done before we read).
+pub(crate) const LIVE_UAV_SYNC: u32 = 2;
+/// Live word `bvhprof`: the structure builder's stages are timed
+/// (`crate::bvhprof`, with `VICTORY_BVH_PROFILE=1`). Timing them from the
+/// start hung the card at the first world load (2026-12-01).
+pub(crate) const LIVE_BVH_PROFILE: u32 = 4;
+/// Live word `allprof`: with it every compute dispatch is timed, not only
+/// the builder's (the ray-tracing passes cost ~110 ms once the structures
+/// are built, the builder itself ~8 ms).
+pub(crate) const LIVE_ALL_PROFILE: u32 = 8;
+
+/// Whether the live word of `flag` is in the file (read by [`live_skipped`]).
+pub(crate) fn live_flag(flag: u32) -> bool {
+    LIVE_FLAGS.load(std::sync::atomic::Ordering::Relaxed) & flag != 0
+}
+
+pub(crate) fn live_skipped(hashes: &[Option<String>; 2], indirect: bool) -> bool {
+    use std::sync::atomic::Ordering;
+    use std::sync::{Mutex, OnceLock};
+    struct Live {
+        path: Option<std::path::PathBuf>,
+        checked: Option<std::time::Instant>,
+        modified: Option<std::time::SystemTime>,
+        hashes: Vec<String>,
+        kinds: [bool; 2],
+    }
+    static LIVE: OnceLock<Mutex<Live>> = OnceLock::new();
+    static ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    if !ANY.load(Ordering::Relaxed) {
+        return false;
+    }
+    let live = LIVE.get_or_init(|| {
+        let path = std::env::var_os("VICTORY_MESH_SKIP_FILE").map(std::path::PathBuf::from);
+        if path.is_none() {
+            ANY.store(false, Ordering::Relaxed);
+        }
+        Mutex::new(Live { path, checked: None, modified: None, hashes: Vec::new(), kinds: [false; 2] })
+    });
+    let mut live = live.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(path) = live.path.clone() else { return false };
+    let now = std::time::Instant::now();
+    if live.checked.is_none_or(|t| now.duration_since(t).as_secs() >= 1) {
+        live.checked = Some(now);
+        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if modified != live.modified {
+            live.modified = modified;
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let words: Vec<&str> =
+                text.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()).collect();
+            live.kinds = ["direct", "indirect"].map(|k| words.contains(&k));
+            let mode = if words.contains(&"flat") { 1 } else if words.contains(&"xonly") { 2 } else { 0 };
+            LIVE_INDIRECT.store(mode, Ordering::Relaxed);
+            let flags = u32::from(words.contains(&"noargsrefresh")) * LIVE_NO_ARGS_REFRESH
+                | u32::from(words.contains(&"uavsync")) * LIVE_UAV_SYNC
+                | u32::from(words.contains(&"bvhprof")) * LIVE_BVH_PROFILE
+                | u32::from(words.contains(&"allprof")) * LIVE_ALL_PROFILE;
+            LIVE_FLAGS.store(flags, Ordering::Relaxed);
+            let hashes: Vec<&str> = words.into_iter().filter(|w| w.len() == 16).collect();
+            live.hashes = super::parse_skip_hashes(&hashes.join(","));
+            tracing::warn!(
+                skipped = live.hashes.len(),
+                direct = live.kinds[0],
+                indirect = live.kinds[1],
+                indirect_mode = live_indirect_mode(),
+                flags = LIVE_FLAGS.load(Ordering::Relaxed),
+                first = ?live.hashes.first(),
+                "live mesh skip: the expanded mesh draws of these shaders are skipped from now on (VICTORY_MESH_SKIP_FILE)"
+            );
+        }
+    }
+    live.kinds[usize::from(indirect)] || hashes.iter().flatten().any(|h| live.hashes.iter().any(|x| x == h))
 }
 
 fn bytecode(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
@@ -746,6 +847,7 @@ fn expanded_mesh_pipeline(
             srv,
             group_bytes: m.bytes_per_group,
             group_vertices: m.vertices_per_group,
+            hashes: [Some(mesh.hash.clone()), pixel.map(|p| p.hash.clone())],
         })),
         state,
     })

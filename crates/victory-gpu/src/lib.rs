@@ -84,6 +84,8 @@ mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
+mod bvhprof;
+#[cfg(windows)]
 mod memory;
 #[cfg(windows)]
 mod shadow;
@@ -108,6 +110,8 @@ mod phases;
 #[cfg(windows)]
 mod viewscan;
 mod watch;
+mod watchclass;
+pub use watchclass::{title_memory_class, title_memory_released, unwatched_cpu_mode};
 #[cfg(windows)]
 mod texback;
 

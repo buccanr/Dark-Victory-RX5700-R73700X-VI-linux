@@ -9266,6 +9266,17 @@ fn split_line(frames: f64) {
 /// spread over the threads kept for the snapshots (`crate::shadow::wide`).
 /// The write-watch journal and the guards are behind their own locks, as
 /// they are for the title's threads.
+/// `VICTORY_DROP_NOOP=1`: [`Batch::drop_noop`] before every flush's asking
+/// (off by default until measured under Proton).
+fn drop_noop_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_DROP_NOOP");
+        tracing::info!(on, "refreshes known to copy nothing dropped before the asking (VICTORY_DROP_NOOP)");
+        on
+    })
+}
+
 fn wide_refresh() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -9589,6 +9600,48 @@ impl Batch {
     const REFRESH_GROUP: usize = 16;
     const REFRESH_PARALLEL_FILTER: usize = 256;
 
+    /// Drops the spans already known to copy nothing before the kernel is
+    /// asked about them or worker threads are woken; in parallel when there
+    /// are many (`VICTORY_DROP_NOOP=1`, from upstream Dark Victory 4ecf4d9:
+    /// most of a frame's refreshes copy nothing, and asking about all of
+    /// them dominated the write-watch time there).
+    fn drop_noop(spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) {
+        if spans.is_empty() {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        let all = spans.len();
+        if spans.len() > Self::REFRESH_PARALLEL_FILTER {
+            use std::sync::atomic::AtomicBool;
+            let width = Self::REFRESH_GROUP;
+            let shared = std::sync::Arc::new(std::mem::take(spans));
+            let keep: std::sync::Arc<Vec<AtomicBool>> =
+                std::sync::Arc::new((0..shared.len()).map(|_| AtomicBool::new(false)).collect());
+            {
+                let shared = shared.clone();
+                let keep = keep.clone();
+                crate::shadow::wide_each(shared.len().div_ceil(width), move |i| {
+                    let from = i * width;
+                    let to = (from + width).min(shared.len());
+                    for (j, (shadow, a, b)) in shared[from..to].iter().enumerate() {
+                        keep[from + j].store(!shadow.nothing_new(*a, *b - *a), Ordering::Relaxed);
+                    }
+                });
+            }
+            let shared = std::sync::Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone());
+            *spans = shared
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| keep[*i].load(Ordering::Relaxed))
+                .map(|(_, span)| span)
+                .collect();
+        } else {
+            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+        }
+        #[cfg(feature = "diagnostics")]
+        FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+    }
+
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -9739,10 +9792,14 @@ impl Batch {
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
+        // many: then beside the others (`VICTORY_DROP_NOOP=1`: dropped here
+        // in any case, in parallel when many, before the asking).
         let mut spans = spans;
+        if drop_noop_on() {
+            Self::drop_noop(&mut spans);
+        }
         let width = if spans.len() > Self::REFRESH_PARALLEL_FILTER { Self::REFRESH_GROUP } else { 1 };
-        if width == 1 {
+        if width == 1 && !drop_noop_on() {
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
@@ -9906,8 +9963,13 @@ impl Batch {
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
         let light = crate::watch::light();
+        if light && drop_noop_on() {
+            let started = std::time::Instant::now();
+            Self::drop_noop(&mut self.refreshes);
+            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
         let width = if self.refreshes.len() > Self::REFRESH_PARALLEL_FILTER { Self::REFRESH_GROUP } else { 1 };
-        if light && width == 1 {
+        if light && width == 1 && !drop_noop_on() {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
@@ -10702,6 +10764,7 @@ impl Meter {
         crate::shadow::back_line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
+        crate::watchclass::line(frames);
         crate::phases::line(frames, ms);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -10731,6 +10794,13 @@ impl Meter {
                      {through:.1} read through the kernel, {left:.1} left for the next refresh (a page was not there), \
                      {filled:.1} first fillings from the pages there (VICTORY_TEXTURE_FILL=0: left empty), {short:.1} of them \
                      with less than was mapped (looked at again)"
+                );
+            }
+            let [capped, bytes] = [0, 1].map(|i| crate::texture::CAPPED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if capped > 0.0 {
+                tracing::info!(
+                    "texture kernel reads put off to a later frame per frame (VICTORY_TEXTURE_SMOOTH=1): {capped:.1}, {:.1} MB",
+                    bytes / 1048576.0
                 );
             }
         }

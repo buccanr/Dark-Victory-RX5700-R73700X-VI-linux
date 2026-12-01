@@ -484,6 +484,36 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
+/// Whether the title buffer at `start` keeps its copy out of the card's
+/// memory: named in the file `VICTORY_CARD_SKIP_FILE` by its start
+/// (`0x...`) or inside a range `lo..hi` (hex), one a line or comma/space
+/// separated, read once. A bisection of which card copy makes the Series S
+/// world draws' stretched triangles (gone with `VICTORY_CARD_BUFFERS=0`,
+/// 2026-12-01).
+fn card_skipped(start: u64) -> bool {
+    static LIST: std::sync::OnceLock<Vec<(u64, u64)>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let Some(path) = std::env::var_os("VICTORY_CARD_SKIP_FILE") else { return Vec::new() };
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let hex = |w: &str| u64::from_str_radix(w.trim().trim_start_matches("0x"), 16).ok();
+        let list: Vec<(u64, u64)> = text
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|w| !w.is_empty())
+            .filter_map(|w| match w.split_once("..") {
+                Some((lo, hi)) => Some((hex(lo)?, hex(hi)?)),
+                None => hex(w).map(|a| (a, a)),
+            })
+            .collect();
+        tracing::warn!(entries = list.len(), "card skip: these title buffers keep their copies out of the card (VICTORY_CARD_SKIP_FILE)");
+        list
+    });
+    let skipped = list.iter().any(|&(lo, hi)| (lo..=hi).contains(&start));
+    if skipped {
+        tracing::info!(start = format_args!("{start:#x}"), "a buffer's host copy kept out of the card by VICTORY_CARD_SKIP_FILE");
+    }
+    skipped
+}
+
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
@@ -5841,7 +5871,7 @@ fn lookup_with(
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
+        let (buffer, card) = match (!card_skipped(key.0)).then(|| card_for(size)).flatten() {
             Some(on_card) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
@@ -6050,6 +6080,13 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    // `VICTORY_BY_ADDRESS=0`: none of these copies, as with
+    // `VICTORY_CARD_BUFFERS=0` but the title buffers' card copies kept (which
+    // half of that switch removes the Series S stretched triangles).
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_BY_ADDRESS").is_none_or(|v| v != "0")) {
+        return None;
+    }
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;

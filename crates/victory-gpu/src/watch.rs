@@ -483,8 +483,27 @@ thread_local! {
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
+/// Memory of ours whose writers announce their writes, and processor-only
+/// title memory, may be answered without the kernel ([`crate::watchclass`]:
+/// `VICTORY_MEMORY_ANNOUNCED`, `VICTORY_UNWATCHED_CPU`).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    if let Some(answer) = crate::watchclass::answer(first, last, kernel_walk) {
+        return answer;
+    }
+    kernel_walk(first, last)
+}
+
+/// [`kernel_written`]'s kernel asking.
+/// `VICTORY_ASK_SKIP_REFUSED=1`: an asking the kernel would refuse (view
+/// memory, or a range it refused before with nothing mapped, allocated or
+/// freed there since) is answered `None` without the call, as the kernel
+/// would answer; `check` asks still and compares ([`crate::watchclass`]).
+fn kernel_walk(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
+    let foreseen = crate::watchclass::foresee(first * PAGE, last * PAGE);
+    if foreseen.skip() {
+        return None;
+    }
     let _phase = crate::phases::enter(crate::phases::P::AskKernel);
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     FOUND.with(|found| {
@@ -494,7 +513,6 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             found.resize(count, 0);
         }
         let mut granularity = 0;
-        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
@@ -507,6 +525,14 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 &mut granularity,
             )
         } != 0;
+        crate::watchclass::asked(
+            first * PAGE,
+            last * PAGE,
+            started.elapsed().as_nanos() as u64,
+            if failed { 0 } else { count },
+            failed,
+        );
+        crate::watchclass::told(first * PAGE, last * PAGE, foreseen, failed);
         #[cfg(feature = "diagnostics")]
         {
             tally(10, u64::from(failed));
@@ -574,6 +600,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         return;
     }
     let (mut asked, mut written) = (Vec::new(), Vec::new());
+    let small = ahead_small();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
@@ -581,7 +608,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         let mut k = i + 1;
         while k < pieces.len()
             && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
+            && last.max(pieces[k].1) - first <= small
         {
             last = last.max(pieces[k].1);
             k += 1;
@@ -737,6 +764,28 @@ fn ask_early(every: std::time::Duration) {
 }
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
+/// The longest run, in pages, [`ask_ahead`] merges into one asking.
+///
+/// `VICTORY_AHEAD_SMALL=1` (from upstream Dark Victory 2a8d10b; off here until
+/// measured under Proton): no longer than the gap a merge may cross at all
+/// (8 MB), not [`AHEAD_MAX`] (1 GB). Upstream measured merged runs spanning
+/// 38 MB that reached memory the kernel keeps no write watch of, so the whole
+/// run was refused and bisected (377 refused callings of 517 a frame); capped,
+/// median frame 69.1 -> 62.0 ms and the flush's copies 10.1 -> 7.1 ms on
+/// Windows.
+fn ahead_small() -> usize {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_AHEAD_SMALL");
+        tracing::info!(on, "write watch: merged ahead askings capped at the gap (VICTORY_AHEAD_SMALL)");
+        on
+    }) {
+        AHEAD_GAP.min(AHEAD_MAX)
+    } else {
+        AHEAD_MAX
+    }
+}
+
 pub(crate) fn ask_ahead_done() {
     let _phase = crate::phases::enter(crate::phases::P::AskWatch);
     let mut j = journal_mut();
@@ -1645,6 +1694,7 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    crate::watchclass::memory_changed(at, len);
     if len == 0 || !known_holes() {
         return;
     }
@@ -2537,6 +2587,7 @@ impl std::hash::Hasher for PageHash {
 
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
+    crate::watchclass::landing(at, len);
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
@@ -3726,6 +3777,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // (With no length: the whole allocation, wherever it ends.)
+    crate::watchclass::memory_changed(at, if len != 0 { len } else { usize::MAX - at });
     if crate::landread::any_kept() {
         // (With no length: the whole allocation, wherever it ends.)
         let n = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
@@ -3785,6 +3838,7 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+    crate::watchclass::memory_changed(at, len);
     if len != 0 {
         state_changed();
     }

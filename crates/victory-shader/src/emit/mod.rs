@@ -1089,8 +1089,11 @@ mod tests {
             let path = entry.unwrap().path();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             let Some(stem) = name.strip_suffix(".mesh.cdxil") else { continue };
+            let before = super::mesh_expand::COUNTS_WRITTEN.load(std::sync::atomic::Ordering::Relaxed);
             match super::translate_mesh_expansion(&std::fs::read(&path).unwrap()) {
                 Ok(m) => {
+                    let written = super::mesh_expand::COUNTS_WRITTEN.load(std::sync::atomic::Ordering::Relaxed) - before;
+                    println!("{stem} counts_written={written}");
                     done += 1;
                     std::fs::write(dir.join(format!("{stem}.expand-cs.dxil")), &m.compute.dxil).unwrap();
                     std::fs::write(dir.join(format!("{stem}.expand-vs.dxil")), &m.vertex.dxil).unwrap();

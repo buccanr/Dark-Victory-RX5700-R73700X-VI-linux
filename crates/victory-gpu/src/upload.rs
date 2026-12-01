@@ -58,6 +58,35 @@ fn gap(taken: &[bool], n: usize) -> Option<usize> {
 /// address reaches, `MEMORY_PAGES`), write-watched as the title's own
 /// pools are (copies then take only written pages).
 pub(crate) fn reserve(len: usize) -> Option<usize> {
+    let at = reserve_with(len, true)?;
+    crate::watchclass::note(at, len, crate::watchclass::UPLOAD, false);
+    Some(at)
+}
+
+/// [`reserve`] for memory every writer of which announces its writes
+/// (`crate::watchclass::announce`: `crate::memory`'s directory and arenas):
+/// not write-watched with `VICTORY_MEMORY_ANNOUNCED=1`. With `check` each
+/// page is written once (with the zero it holds) and the watch reset, so
+/// the kernel's first answer is of writes only (Windows reports a page
+/// written at its first touch, a read too: Drumroll's
+/// `the_first_touch_of_fresh_memory_is_reported_written`).
+pub(crate) fn reserve_announced(len: usize) -> Option<usize> {
+    let mode = crate::watchclass::announced_mode();
+    let at = reserve_with(len, mode != 1)?;
+    if mode == 2 {
+        for page in (at..at + len).step_by(4096) {
+            // SAFETY: fresh zeroed memory of ours, read-write.
+            unsafe { (page as *mut u8).write_volatile(0) };
+        }
+        // SAFETY: the whole fresh allocation.
+        unsafe { windows_sys::Win32::System::Memory::ResetWriteWatch(at as *const _, len) };
+    }
+    crate::watchclass::note(at, len, crate::watchclass::OURS, mode == 1);
+    Some(at)
+}
+
+/// [`reserve`], write-watched if `watched`.
+fn reserve_with(len: usize, watched: bool) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
         PAGE_READWRITE, VirtualAlloc2,
@@ -78,7 +107,7 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
             std::ptr::null_mut(),
             std::ptr::null(),
             len,
-            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            MEM_RESERVE | MEM_COMMIT | if watched { MEM_WRITE_WATCH } else { 0 },
             PAGE_READWRITE,
             &mut parameter,
             1,

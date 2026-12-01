@@ -412,6 +412,60 @@ fn fill_unlocked() -> bool {
 /// got less than was mapped (their slots are looked at again).
 pub(crate) static UNLOCKED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line: kernel reads [`kernel_budget`] put off to
+/// a later frame, and their megabytes.
+pub(crate) static CAPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether a frame's texture reads through the kernel ([`no_wait`]) are
+/// capped (`VICTORY_TEXTURE_SMOOTH=1`, from upstream Dark Victory cf6c116;
+/// off here until measured under Proton). While the world streams, the
+/// refreshes that do not wait read through the kernel, about 0.6 ms a
+/// megabyte; a burst of them is the lone 300 ms frame. Capped, a frame reads
+/// only `VICTORY_TEXTURE_KERNEL_MB` (default 64) and the rest goes over the
+/// next frames. Upstream (Windows, RX 6600): median 58.0 -> 52.6 ms, p90
+/// 65.7 -> 59.4, same untracked re-upload rate.
+fn smoothing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_TEXTURE_SMOOTH");
+        tracing::info!(on, mb = kernel_mb(), "texture kernel reads capped per frame (VICTORY_TEXTURE_SMOOTH, VICTORY_TEXTURE_KERNEL_MB)");
+        on
+    })
+}
+
+/// The megabytes a frame may read through the kernel while [`smoothing`].
+fn kernel_mb() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_KERNEL_MB").ok().and_then(|v| v.parse().ok()).filter(|m| *m > 0).unwrap_or(64)
+    })
+}
+
+/// Whether `size` bytes of kernel read fit this frame's budget (a soft cap:
+/// threads racing over a new frame may spend a little of it early).
+fn kernel_budget(size: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !smoothing() {
+        return true;
+    }
+    let cap = kernel_mb() << 20;
+    static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SPENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let frame = crate::frame::current();
+    if FRAME.load(Relaxed) != frame {
+        FRAME.store(frame, Relaxed);
+        SPENT.store(0, Relaxed);
+    }
+    if SPENT.fetch_add(size as u64, Relaxed) < cap {
+        true
+    } else {
+        SPENT.fetch_sub(size as u64, Relaxed);
+        CAPPED[0].fetch_add(1, Relaxed);
+        CAPPED[1].fetch_add(size as u64, Relaxed);
+        false
+    }
+}
+
 /// Since the last frame-rate line, of texture refreshes on every thread, in
 /// microseconds: waiting for the texture's own lock (another thread is
 /// refreshing the same texture), asking the write watch and the guards,
@@ -1481,6 +1535,14 @@ impl Staging {
     /// pages that are there ([`Staging::fill`]). Returns the bytes read.
     fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
+        // The frame's share of kernel reads is spent: read at a later
+        // refresh. Only a staging buffer filled before is put off (one never
+        // filled still takes its first filling), and what was learnt about
+        // writes is forgotten so it is not passed over as unwritten.
+        if last.hash.is_some() && !kernel_budget(size) {
+            last.asked = 0;
+            return 0;
+        }
         let read = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
                 return false;
