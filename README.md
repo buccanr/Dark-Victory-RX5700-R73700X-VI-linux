@@ -23,68 +23,69 @@ shaders, which RDNA1 does not have. This fork runs each mesh program as a
 compute pass that writes its triangles to a fixed buffer and draws them with an
 ordinary vertex shader (the *mesh expansion*), so that geometry is drawn.
 
-## Status (1 December 2026)
+## Status (1 December 2026, evening)
 
 | | |
 |---|---|
 | Boot, menus, intro, prologue, open world | Runs under Proton Experimental |
-| Console profile | **Series S** is now the main profile (in a gamescope window); Series X still runs |
-| Frame rate | Series S: about **7–10 FPS** in the prison prologue. Series X: about 9–10 FPS in the prison, 5–9 FPS in the open world (1440p output, scene at 2/3 scale) |
+| Console profile | **Series S** (in a gamescope window); Series X also runs |
+| Frame rate (Series S, prison prologue) | About **10–13 FPS** in cells and corridors (~80–100 ms a frame), **6–8 FPS** in the crowded hall; worst frames 200–370 ms |
 | Mesh-shader geometry | **Drawn** through the mesh expansion: ground, buildings, characters |
-| Series S stretched triangles | **Fixed** (1 December): the global-illumination probe tracer is dropped (see below) |
-| Faces, some doors and hair | Partly missing: 252 pixel shaders read per-vertex attributes, which needs host barycentrics |
-| RAM / VRAM | About 5 GB private bytes, steady; VRAM 7.2–7.4 GB of 7.8 GB; some textures stay missing under the caps |
-| Ray tracing | Off by default; the console's structure builder runs with `VICTORY_BVH_BUILDER=1` (correct lighting, about 4 FPS on the RX 5700) |
-| FSR 4, frame generation | The title's FSR 4 runs on Series S; frame generation is not used |
+| Faces, skin, hands, cars | **Drawn**, eyes animated. Mouths do not move yet |
+| Objects using per-corner attributes (lights, posters, signs, furniture) | **Drawn**, with a flat approximation of per-corner values |
+| Series S stretched triangles | **Fixed**: the global-illumination probe tracer is skipped |
+| RAM / VRAM | About 18–19 GB RAM; VRAM 6.6–7.1 GB of 7.8 GB |
+| Ray tracing | Off by default; `VICTORY_BVH_BUILDER=1` emulates it (correct lighting, about 4 FPS) |
+| FSR 4, frame generation | The title's FSR 4 runs on Series S; no frame generation |
 
-Branches: `main` holds everything tested (rendering work, CPU-side switches
-from `cpu-work` and `draw-cost`, all off by default unless noted). Experiments
-under test live on their own branches until a test run passes.
+`main` holds everything tested; experiments live on their own branches until a
+test run passes.
 
-## Series S: the stretched triangles (1 December 2026)
+## Fixed on 1 December 2026
 
-On Series S only, big stretched triangles flickered between floors and ceilings.
-They are not geometry: they come from the title's global-illumination screen-probe
-tracer, `CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar`
+### Missing and transparent faces
+
+Since 29 November, heads and faces were transparent or black (eyes and teeth
+floating), the skin of arms and hands often black, and some cars black. Runs of
+older runtime builds against the same game state narrowed it to the mesh
+batching switch, `VICTORY_MESH_BATCH=1` (each expanded mesh draw writes its
+records at its own offset of a shared buffer, with lighter barriers). With
+batching off, faces, eyes, skin, hands and cars draw again on both consoles.
+Batching stays off until its path is fixed.
+
+### Series S stretched triangles
+
+On Series S, big stretched triangles flickered between floors and ceilings.
+They come from the title's global-illumination screen-probe tracer,
+`CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar`
 (compute shader `f22a76fcb967ee59`). It walks the ray-tracing structures with
 plain memory loads, and the console's structure builder is off by default
-(`VICTORY_BVH_BUILDER`), so it walks structures that were never built and its
-probes pick up garbage hits.
+(`VICTORY_BVH_BUILDER`), so it walks structures that were never built.
 
-- **Default fix**: drop that one pass. Put `f22a76fcb967ee59` in a file and point
-  `VICTORY_MESH_SKIP_FILE` at it. The ambient stand-in (`VICTORY_AMBIENT`) gives
-  the indirect light; shadows are softer, the frame rate is unchanged.
+- **Default fix**: skip that one pass (`f22a76fcb967ee59` in the file named by
+  `VICTORY_MESH_SKIP_FILE`). The ambient stand-in (`VICTORY_AMBIENT`) gives the
+  indirect light; shadows are softer, the frame rate is unchanged.
 - **Emulated ray tracing instead**: `VICTORY_BVH_BUILDER=1` builds the structures.
-  The lighting is the title's own and correct, but the RX 5700 has no ray-tracing
-  hardware: about 4 FPS instead of 7–8. The builder itself costs only 6–8 ms of GPU
-  a frame; the rest is the ray passes walking real structures. A new light shows
-  the triangles for one frame (its pages arrive a frame late).
-  `VICTORY_BVH_EVERY=N` (builder one frame in N) does not work: part of the
-  structures is rebuilt every frame.
+  The lighting is the title's own, but the RX 5700 has no ray-tracing hardware:
+  about 4 FPS. The builder itself costs only 6–8 ms of GPU a frame; the rest is
+  the ray passes walking real structures.
 
-How it was found, and tools that stay in the tree (all off by default, diagnostics):
+Tools from the hunt that stay in the tree (diagnostics builds, off by default):
+`VICTORY_MESH_SKIP_FILE=<file>` is read again every second while the title runs
+(16-digit shader hashes; matching expanded mesh draws and shaders that read memory
+by address are dropped), so draws can be bisected without reloading.
+`VICTORY_BVH_PROFILE=1` times the structure builder per stage (or every dispatch)
+once the live word `bvhprof` (`allprof`) is written to that file.
 
-- `VICTORY_MESH_SKIP_FILE=<file>`: 16-digit shader hashes, read again every
-  second while the title runs; matching expanded mesh draws and shaders that read
-  memory by address are dropped. The words `direct` / `indirect` drop all expanded
-  mesh draws of that kind. This allowed bisecting without reloading: several
-  skip sets crashed the cinematic-to-prison load when applied from the start.
-- `VICTORY_CARD_SKIP_FILE=<file>` (title buffers kept off the card, by start
-  address or `lo..hi`), `VICTORY_BY_ADDRESS=0` (no copies of memory read by
-  address; this drops every draw that needs them).
-- `VICTORY_BVH_MISS=1` (from ITzNomadic/VIctory: the BVH node test always
-  misses; it did not help here because the tracer reads nodes with plain loads),
-  `VICTORY_BVH_PROFILE=1` (GPU time per builder stage, enabled by the live word
-  `bvhprof` once the game has loaded: timing it from the start hung the GPU).
-- `VICTORY_MESH_COUNTS=1`: the mesh expansion honours the vertex and primitive
-  counts each program asks for at run time (`GS_ALLOC_REQ`), as the console's
-  hardware does. Correct, but it was not the cause.
-- Ruled out on the way: mesh batching, barycentrics, the Series S-only `PORT_*`
-  switches, the `--safe` profile, the title's FSR 4, the indirect argument path,
-  and the write accounting of card copies.
+### Objects with per-corner attributes
 
-Series S also uses `VICTORY_TEXTURE_BUDGET_MB=2200` here (fewer textures
-refused for room at the same frame rate).
+242 pixel shaders read the attribute values of a triangle's other corners
+(`attributeAtVertex`), which needs host barycentrics that RADV on RDNA1 lacks;
+their draws were dropped (ceiling lights, posters, books, boxes, signs, chairs).
+`VICTORY_BARY_FLAT=1` (now a default) gives them the provoking corner's value
+instead. Exact per-corner values need a driver with
+`VK_KHR_fragment_shader_barycentric` on Navi 10 (under test) or a pass that hands
+the three corners' values to the pixel shader.
 
 ## Rendering work on RDNA1
 
@@ -92,73 +93,34 @@ refused for room at the same frame rate).
   and [DanShag/deVIant](https://github.com/DanShag/deVIant)): each mesh program
   runs as a compute pass into one fixed expansion buffer
   (`VICTORY_MESH_EXPANSION_MB`, 64 here), then an ordinary instanced draw.
-  `VICTORY_MESH_BATCH=1` gives each expanded draw its own records (+1 FPS).
-- **Instance-blind indirect draws** draw one instance
-  (`VICTORY_INSTANCE_BLIND`, `VICTORY_ONE_INSTANCE`). The title's screen-tile pass
-  `24abbd85477b8da6` still hangs the RX 5700 and is skipped with
-  `VICTORY_SKIP_PIPELINES`.
 - **Barycentrics without host support** (after cyberclanker/victory-rhi 30438d1):
-  detected from D3D12 options; pixel shaders read passed barycentrics written by
-  the expansion's vertex shader or a generated geometry shader
-  (`VICTORY_PASSED_BARY`). Shaders that read other corners' attributes
-  (`attributeAtVertex`) are still refused (`VICTORY_BARY_FLAT=1` approximates
-  them flat).
-- **Output and scene scale** (`VICTORY_OUTPUT=1440p`, `VICTORY_RENDER_SCALE=0.6667`):
-  the Series X 4K pass is skipped. `1080p` output crashes the title at start.
-- VRAM caps that keep the card under its budget: `VICTORY_TEXTURE_ROOM_PERCENT=78`,
-  `VICTORY_TEXTURE_BUDGET_MB=1700`, `VICTORY_MEMORY_CARD_MB=512`,
-  `VICTORY_CARD_BUFFERS_MB=896` (see below).
+  detected from D3D12 options; pixel shaders read barycentrics passed by the
+  expansion's vertex shader or a generated geometry shader. Per-corner reads use
+  `VICTORY_BARY_FLAT=1` (above).
+- **Output and scene scale** (Series X only: `VICTORY_OUTPUT=1440p`,
+  `VICTORY_RENDER_SCALE=0.6667`): the Series X 4K pass is skipped.
+- **Screen-tile pass** `24abbd85477b8da6` hangs the RX 5700 past the beach and is
+  skipped (`VICTORY_SKIP_PIPELINES`).
+- VRAM caps keep the card under its budget (see the settings table).
 
-## CPU-side findings
+## CPU side
 
 The GPU is only 60–90% busy: the frame is bound by the thread that prepares
-submissions and by its waits. Measured with `VICTORY_PHASES=1` (exclusive
-wall-clock phases of the submitting thread; all phases add up to the frame):
+submissions and by the cost of each draw (`VICTORY_PHASES=1` splits the
+submitting thread's frame into phases). What helped and is on by default:
 
-- One GPU-side "wait for a memory value" per frame used to drain every flight
-  (~53 ms of ~110). The title waits on a 64-bit counter that only a later
-  submission writes. `VICTORY_VALUE_HOLD` holds such a list instead of draining
-  (works, but no FPS gain and a brief lighting glitch: off by default,
-  `=1` turns it on).
-- What remains is spread out: snapshots of GPU-written buffers (~11 ms),
-  write-tracking bookkeeping (~11 ms), card planning (~11 ms), heap waits,
-  pool joins, kernel write-watch asks (~5 ms).
-- `VICTORY_FETCH_STAT=1`: of ~30–37 MB landed back per frame, half is re-read
-  at once by the refresh (an echo); `VICTORY_LAND_ECHO=1` suppresses its
-  re-send (on in the reference profile).
-- `VICTORY_CARD_BUFFERS_MB=768` (was 512) moved more big compares onto the card:
-  8–10 FPS instead of ~8.
-- Tried without gain: `VICTORY_KEEP_SNAPSHOTS`, `VICTORY_WIDE_THREADS=6`,
-  `VICTORY_RANGE_PROOFS`, `VICTORY_GUARDS_SHARED`, `VICTORY_GUARDS_SPLIT` (the
-  guard lock is not the critical path), `VICTORY_CARD_AWAKE` (inflates GPU load
-  to 99% without FPS change).
-- **View scan prototype** (`native/victory_uffd/`, `VICTORY_VIEW_SCAN=1`, shadow
-  mode only): a Wine unixlib that tracks writes to section views with Linux
-  userfaultfd async write-protect and `PAGEMAP_SCAN`, instead of read-only guards
-  and an exception handler. It loads under Proton and a standalone Proton test
-  (`native/victory_uffd/test/`) shows every write is seen, but in the game the
-  shadow comparison still disagrees with the guards. Parked.
-- More card buffers (`VICTORY_CARD_BUFFERS_MB=896`, `_MIN_KB=1024`,
-  `VICTORY_CARD_SMALL_MB=384`, `VICTORY_CARD_ROOM_FOR_BUFFERS=1`): CPU snapshots
-  fell from ~118 to ~24 MB a frame.
-- In the open world the title's render workers spend ~45% of their time in
-  per-draw descriptor translation; `VICTORY_FIND_QUICK_KNOWN` and
-  `VICTORY_TABLE_MEMO` (off) measured that, without an FPS change.
-- The console audio decoder (Opus) ran inline on the busiest title thread;
-  `VICTORY_APU_ASYNC` (now on by default, `=0` turns it off) decodes on a
-  worker: about +1 FPS.
-- From upstream Dark VIctory (1 December, off by default): `VICTORY_DROP_NOOP`
-  (refresh spans that copy nothing are dropped before the write-watch ask),
-  `VICTORY_AHEAD_SMALL` (merged asks capped at the gap), `VICTORY_TEXTURE_SMOOTH`
-  (at most `VICTORY_TEXTURE_KERNEL_MB` of kernel texture reads a frame). Not yet
-  measured here. `VICTORY_ASK_SKIP_REFUSED=1` skips the ~220 write-watch asks a
-  frame the kernel refuses: safe, but they cost only ~12 µs each.
-- `VICTORY_LAND_READ_ONLY=1|trip` (off; after liam-mcelhaney122/VIctory-Drumroll):
-  GPU-written 64 KiB blocks the title has not touched for 30 frames stay on the
-  card behind a no-access tripwire (all views of a page together), and come back
-  on first touch. Safe in tests, 17 MB a frame not copied back, but no FPS gain:
-  the copy-back runs beside the frame, not in it.
-- Research notes behind these choices are kept outside the repository.
+- **More work on the card** (`VICTORY_CARD_BUFFERS_MB=896`, `_MIN_KB=1024`,
+  `VICTORY_CARD_SMALL_MB=384`, `VICTORY_CARD_ROOM_FOR_BUFFERS=1`): CPU snapshots of
+  GPU-written buffers fell from ~118 to ~24 MB a frame.
+- **`VICTORY_LAND_ECHO=1`**: of ~30–37 MB landed back per frame, half was re-read
+  at once by the refresh; the echo is no longer sent again.
+- **`VICTORY_APU_ASYNC`**: the console audio decoder (Opus) runs on a worker
+  instead of the busiest title thread: about +1 FPS.
+- **From upstream Dark VIctory** (1 December): `VICTORY_OPEN_ONE_VIEW=0` (a write
+  fault opens all views of a page at once), `VICTORY_AHEAD_SMALL=1` with
+  `VICTORY_DROP_NOOP=1` (smaller write-watch asks, no-op refreshes dropped first)
+  and `VICTORY_TEXTURE_SMOOTH=1` (kernel texture reads capped per frame). Together
+  they cut the worst frames from about 600 ms to 200–370 ms.
 
 ## Reference machine
 
@@ -169,7 +131,7 @@ wall-clock phases of the submitting thread; all phases add up to the frame):
 | CPU | AMD Ryzen 7 3700X, 16 logical processors |
 | GPU | AMD Radeon RX 5700, 8 GB, RDNA1 (RADV), Resizable BAR on, 150 W power limit |
 | RAM | 32 GB (up to 24 GB for the game) |
-| Output | 2560×1440 monitor; the title presents 2560×1440 with `VICTORY_OUTPUT=1440p` |
+| Output | 2560×1440 monitor |
 | Console profile | Xbox Series S in a gamescope window (`gamescope -W 2560 -H 1440`, without `-f`; under bare sway it faulted the compositor). Series X also runs |
 
 ## Linux and RDNA1 changes
@@ -183,42 +145,24 @@ wall-clock phases of the submitting thread; all phases add up to the frame):
   of two buffers (`VICTORY_MESH_EXPANSION_MB`, default 128 MiB; 64 is used here).
   Indirect mesh draws go through a small pass that writes the dispatch and draw
   arguments. All 174 mesh programs of a run of the title expand.
-  `VICTORY_MESH_EXPANSION=0` refuses mesh pipelines as before;
-  `VICTORY_MESH_EXPANSION_SKIP=<hashes>` leaves chosen mesh shaders unexpanded.
-  A first attempt in this fork, with scratch buffers per command list, was dropped
-  because VRAM grew to about 17 GB.
-- **`VICTORY_MESH_BATCH=1`** (off by default; relies on vkd3d-proton): each
-  expanded draw's records get their own offset in the buffer, with one UAV barrier
-  between pass and draw instead of a transition pair. With
-  `VICTORY_MESH_BATCH_KB=1024` it gave about +1 FPS. Lists now also close the
-  expansion buffers back to the common state.
+  `VICTORY_MESH_EXPANSION=0` refuses mesh pipelines as before.
+  `VICTORY_MESH_BATCH=1` (records at their own offsets, one UAV barrier) breaks
+  faces and skin and must stay off.
 - **Passed barycentrics** (`crates/victory-shader/src/emit/barygs.rs`, after
   [cyberclanker/victory-rhi](https://github.com/cyberclanker/victory-rhi) 30438d1):
-  RADV on RDNA1 has no `VK_KHR_fragment_shader_barycentric`, and 205 pixel shaders
-  read barycentrics. When `OPTIONS3.BarycentricsSupported` is false (or
-  `VICTORY_PASSED_BARY=1`), the expansion vertex shader or a geometry stage passes
-  them in. Shaders that read other corners' values (`attributeAtVertex`) are still
-  refused; `VICTORY_BARY_FLAT=1` approximates them with the provoking vertex.
+  RADV on RDNA1 has no `VK_KHR_fragment_shader_barycentric`. When
+  `OPTIONS3.BarycentricsSupported` is false (or `VICTORY_PASSED_BARY=1`), the
+  expansion vertex shader or a geometry stage passes them in; `VICTORY_BARY_FLAT=1`
+  approximates per-corner reads with the provoking vertex.
 - **Output and scene scale** (`apps/victory/src/output_scale.rs`, Series X only,
   off by default, after DexNom/VIctory and cyberclanker/victory-rhi): on Series X
   the title presents 3840×2160 with a 2560×1440 scene, whatever
   `VICTORY_DISPLAY_MODE` says. `VICTORY_OUTPUT=1440p` patches the output mode and
-  `VICTORY_RENDER_SCALE=0.2..1` the temporal scene scale. 1440p at 0.6667 was the
-  best (8 FPS, steadier). `VICTORY_OUTPUT=1080p` makes the title crash at startup
-  and is unusable.
+  `VICTORY_RENDER_SCALE=0.2..1` the temporal scene scale; 1440p at 0.6667 is used.
 - **Screen-tile pass**: one title indirect pass (vertex shader `24abbd85477b8da6`)
   hangs the GPU (gfx ring timeout, sometimes a full GPU reset) when the world opens
-  up past the beach. Indirect draws whose vertex shader ignores the instance are
-  now held to one instance (`VICTORY_INSTANCE_BLIND`, `VICTORY_ONE_INSTANCE`), but
-  the hang remains, so runs skip that pass with
-  `VICTORY_SKIP_PIPELINES=24abbd85477b8da6` (diagnostics build).
-- **`VICTORY_ALLOCATOR_TRIM=1`** (off by default, from
-  [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
-  and skornuta/victory-memory-stack): renews old host command allocators and trims
-  idle pools. Not needed so far.
-- **`VICTORY_INDIRECT_MERGE=1`** (off by default, from VIctory-NVIDIA 28f6e25):
-  joins back-to-back one-record indirect executions. This title records other calls
-  between them, so none could join.
+  up past the beach; runs skip it with `VICTORY_SKIP_PIPELINES=24abbd85477b8da6`
+  (diagnostics build).
 - **wineserver view tree** (`linux/wine/`): Wine's per-process view list is walked
   on every map and unmap, and VIctory keeps tens of thousands of views. The patch
   indexes them in a red-black tree. wineserver fell from 25% to 0.7% of samples,
@@ -244,34 +188,62 @@ wall-clock phases of the submitting thread; all phases add up to the frame):
 ```sh
 RUSTFLAGS="-C target-cpu=znver2" cargo xwin build --locked --release -p victory --features diagnostics --bins --target x86_64-pc-windows-msvc
 linux/wine/build-wineserver.sh   # once per Proton Experimental update
-native/victory_uffd/build.sh     # only for the VICTORY_VIEW_SCAN prototype
 ```
 
 Run it with Proton from a batch file (Proton gives console programs no terminal),
 with `VICTORY_CACHE_DIR` and `VICTORY_DATA_DIR` set, Microsoft's
 `d3dcompiler_47.dll` next to `victory.exe` (`WINEDLLOVERRIDES=d3dcompiler_47=n,b`;
-Wine's own cannot compile the runtime's helper shaders), the settings above and:
+Wine's own cannot compile the runtime's helper shaders), the settings below and:
 
 ```bat
-victory.exe run "Z:\path\to\game_scarlett_master.exe" --execute --console series-x
+victory.exe run "Z:\path\to\game_scarlett_master.exe" --execute --console series-s
 ```
 
-Settings used on the reference machine:
+On Series S, start Proton inside `gamescope -W 2560 -H 1440 --`.
+
+### Settings used on the reference machine
+
+Rendering:
+
+| Setting | Value | Why |
+|---|---|---|
+| `VICTORY_MESH_EXPANSION_MB` | `64` | VRAM room |
+| `VICTORY_MESH_BATCH` | `0` | batching breaks faces and skin |
+| `VICTORY_BARY_FLAT` | `1` | draws the 242 per-corner pixel shaders |
+| `VICTORY_SKIP_PIPELINES` | `24abbd85477b8da6` | avoids the screen-tile GPU hang |
+| `VICTORY_AMBIENT` | `0.8` | indirect light stand-in |
+| `VICTORY_MESH_SKIP_FILE` (Series S) | a file holding `f22a76fcb967ee59` | no stretched triangles |
+| `VICTORY_OUTPUT` / `VICTORY_RENDER_SCALE` (Series X) | `1440p` / `0.6667` | no 4K pass |
+
+Memory and VRAM:
 
 | Setting | Value | Why |
 |---|---|---|
 | `VICTORY_INPLACE` | `0` | userptr imports are re-checked at every submission |
-| `VICTORY_OUTPUT` / `VICTORY_RENDER_SCALE` | `1440p` / `0.6667` | best frame rate and stability |
-| `VICTORY_MESH_BATCH` / `VICTORY_MESH_BATCH_KB` | `1` / `1024` | fewer barrier pairs |
-| `VICTORY_MESH_EXPANSION_MB` | `64` | VRAM room |
-| `VICTORY_SKIP_PIPELINES` | `24abbd85477b8da6` | avoids the screen-tile GPU hang |
-| `VICTORY_CARD_BUFFERS_MB` | `768` | halves the copy-back time (8–10 FPS) |
-| `VICTORY_TEXTURE_ROOM_PERCENT` / `VICTORY_TEXTURE_BUDGET_MB` | `78` / `1700` | keeps VRAM under 8 GB on a first visit to a scene |
+| `VICTORY_TEXTURE_ROOM_PERCENT` | `78` | keeps VRAM under 8 GB on a first visit to a scene |
+| `VICTORY_TEXTURE_BUDGET_MB` | `1700`, Series S `2200` | room for textures; Series S has more VRAM to spare |
 | `VICTORY_MEMORY_CARD_MB` | `512` | VRAM room |
-| `VICTORY_MESH_SKIP_FILE` (Series S) | a file holding `f22a76fcb967ee59` | no stretched triangles (see above) |
-| `VICTORY_TEXTURE_BUDGET_MB` (Series S) | `2200` | more textures, same frame rate |
+| `VICTORY_CARD_BUFFERS_MB` / `_MIN_KB` | `896` / `1024` | compares on the card instead of CPU snapshots |
+| `VICTORY_CARD_SMALL_MB` / `VICTORY_CARD_ROOM_FOR_BUFFERS` | `384` / `1` | same |
 
-`VICTORY_OUTPUT` / `VICTORY_RENDER_SCALE` are for the Series X profile only.
+Submission and synchronization:
+
+| Setting | Value |
+|---|---|
+| `VICTORY_OPEN_ONE_VIEW` | `0` |
+| `VICTORY_AHEAD_SMALL` / `VICTORY_DROP_NOOP` | `1` / `1` |
+| `VICTORY_TEXTURE_SMOOTH` | `1` |
+| `VICTORY_APU_ASYNC` | `1` |
+| `VICTORY_LAND_ECHO` / `VICTORY_LAND_THREADS` | `1` / `6` |
+| `VICTORY_LATE_WAIT` / `VICTORY_ASYNC_PRESENT_COPY` | `3` / `1` |
+| `VICTORY_RECORDED_BUFFERS` / `VICTORY_UAV_WRITE_PROOF` | `1` / `1` |
+| `VICTORY_JOIN_PARTS` / `VICTORY_TEXTURE_STAGE_MS` | `4` / `16` |
+| `VICTORY_PORT_DESCRIPTORS` / `_GUARD` / `_JOURNAL` / `_CONSTANTS` (Series S) | `1` |
+
+The title's own graphics settings (`settings.xml` in the data directory) are at
+the lowest preset, with ray-traced dynamic shadows, motion blur, particle and
+tinted shadows, SSR water reflections and damage models off, `lodScale` 0.7 and
+`grassLod` 0.5: steadier frame times and more objects within the VRAM budget.
 
 Also set the kernel parameter `amdgpu.lockup_timeout=10000`, so that a GPU hang is
 less likely to take the desktop down with it. Keep vkd3d breadcrumbs
@@ -279,12 +251,14 @@ less likely to take the desktop down with it. Keep vkd3d breadcrumbs
 
 ### Known limitations on Linux
 
-- Faces, some doors and hair are missing: about 220 pixel shaders read other
-  corners' attributes, which the passed barycentrics do not cover yet.
+- Mouths do not move when characters talk (eyes do).
+- Per-corner attribute reads are approximated flat: some surfaces can look blocky.
+- The crowded prison hall drops to 6–8 FPS: the frame is bound by the cost of
+  each draw on the CPU side.
 - Textures can be missing or late: the VRAM caps that keep the card under 8 GB
   leave some title textures without room.
 - The screen-tile pass is skipped, which may leave some effect undrawn.
-- Frame rate is limited by CPU preparation and swings with the scene.
+- Ray tracing is off (no hardware for it on RDNA1); shadows are softer.
 
 ## Upstream Dark VIctory (Windows, RX 6600)
 
