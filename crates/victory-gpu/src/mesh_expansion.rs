@@ -228,7 +228,7 @@ impl Slot {
         let most = (room / u64::from(group_bytes.max(1))).min(u64::from(u32::MAX)) as u32;
         let args = self.scratch.args.clone();
         barriers(list, &mut [(&args, &mut self.args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)], true);
-        let constants = [group_vertices, most, 0, 0];
+        let constants = [group_vertices, most, crate::pipeline::host::live_indirect_mode(), 0];
         // SAFETY: an open list; our root signature and pipeline; `source`
         // is a live title buffer copy, the arguments ours.
         unsafe {
@@ -250,7 +250,10 @@ const ARGS: &str = r#"
 cbuffer Draw : register(b0) {
     uint group_vertices;
     uint most;
-    uint pad0;
+    // 0: the title's x, y, z as they are; 1: their product along x (one
+    // record a group, as the expansion indexes them by group x alone);
+    // 2: x alone (the record read as the console's one-dimensional count).
+    uint mode;
     uint pad1;
 };
 ByteAddressBuffer src : register(t0);
@@ -259,9 +262,15 @@ RWByteAddressBuffer dst : register(u0);
 [numthreads(1, 1, 1)]
 void main() {
     uint3 g = src.Load3(0);
+    if (mode == 2u) {
+        g = uint3(g.x, 1u, 1u);
+    }
     bool fits = g.x <= 65535u && g.y <= 65535u && g.z <= 65535u;
     uint n = fits ? g.x * g.y * g.z : 0xffffffffu;
-    if (n > most) {
+    if (mode == 1u && n <= 65535u) {
+        g = uint3(n, 1u, 1u);
+    }
+    if (n > most || (mode != 0u && n > 65535u)) {
         g = uint3(0, 0, 0);
         n = 0;
     }

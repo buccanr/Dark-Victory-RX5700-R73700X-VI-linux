@@ -610,6 +610,15 @@ pub(crate) struct MeshDraw {
 /// The words `direct` and `indirect` in the file skip all expanded draws of
 /// that kind (the title's group count given on the CPU, or read by the GPU
 /// from the title's indirect record).
+static LIVE_INDIRECT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// How the indirect expanded draws read the title's record, from the live
+/// file's words (`flat`: x * y * z groups along x, `xonly`: x alone; neither:
+/// x, y, z as they are). Read with [`live_skipped`], which runs first.
+pub(crate) fn live_indirect_mode() -> u32 {
+    LIVE_INDIRECT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn live_skipped(hashes: &[Option<String>; 2], indirect: bool) -> bool {
     use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
@@ -644,12 +653,15 @@ pub(crate) fn live_skipped(hashes: &[Option<String>; 2], indirect: bool) -> bool
             let words: Vec<&str> =
                 text.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()).collect();
             live.kinds = ["direct", "indirect"].map(|k| words.contains(&k));
+            let mode = if words.contains(&"flat") { 1 } else if words.contains(&"xonly") { 2 } else { 0 };
+            LIVE_INDIRECT.store(mode, Ordering::Relaxed);
             let hashes: Vec<&str> = words.into_iter().filter(|w| w.len() == 16).collect();
             live.hashes = super::parse_skip_hashes(&hashes.join(","));
             tracing::warn!(
                 skipped = live.hashes.len(),
                 direct = live.kinds[0],
                 indirect = live.kinds[1],
+                indirect_mode = live_indirect_mode(),
                 first = ?live.hashes.first(),
                 "live mesh skip: the expanded mesh draws of these shaders are skipped from now on (VICTORY_MESH_SKIP_FILE)"
             );
