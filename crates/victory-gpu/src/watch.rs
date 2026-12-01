@@ -600,6 +600,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         return;
     }
     let (mut asked, mut written) = (Vec::new(), Vec::new());
+    let small = ahead_small();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
@@ -607,7 +608,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         let mut k = i + 1;
         while k < pieces.len()
             && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
+            && last.max(pieces[k].1) - first <= small
         {
             last = last.max(pieces[k].1);
             k += 1;
@@ -763,6 +764,28 @@ fn ask_early(every: std::time::Duration) {
 }
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
+/// The longest run, in pages, [`ask_ahead`] merges into one asking.
+///
+/// `VICTORY_AHEAD_SMALL=1` (from upstream Dark Victory 2a8d10b; off here until
+/// measured under Proton): no longer than the gap a merge may cross at all
+/// (8 MB), not [`AHEAD_MAX`] (1 GB). Upstream measured merged runs spanning
+/// 38 MB that reached memory the kernel keeps no write watch of, so the whole
+/// run was refused and bisected (377 refused callings of 517 a frame); capped,
+/// median frame 69.1 -> 62.0 ms and the flush's copies 10.1 -> 7.1 ms on
+/// Windows.
+fn ahead_small() -> usize {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_AHEAD_SMALL");
+        tracing::info!(on, "write watch: merged ahead askings capped at the gap (VICTORY_AHEAD_SMALL)");
+        on
+    }) {
+        AHEAD_GAP.min(AHEAD_MAX)
+    } else {
+        AHEAD_MAX
+    }
+}
+
 pub(crate) fn ask_ahead_done() {
     let _phase = crate::phases::enter(crate::phases::P::AskWatch);
     let mut j = journal_mut();

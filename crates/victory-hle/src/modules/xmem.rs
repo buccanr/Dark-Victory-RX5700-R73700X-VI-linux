@@ -1865,6 +1865,31 @@ fn commit_limit_message(
     message
 }
 
+/// Counts a partial unmap of a multi-page view, which [`unmap`] does by
+/// unmapping the whole view and mapping the `kept` bytes again: a title
+/// write to those bytes in between is lost (VKtory #110 found it, 5 of 50 in
+/// a strict test). Logged every 5 s while it happens, so a run says whether
+/// porting VKtory's one-view-per-page fix is worth it.
+fn note_split(kept: usize) {
+    static SPLITS: AtomicU64 = AtomicU64::new(0);
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    SPLITS.fetch_add(1, Ordering::Relaxed);
+    KEPT.fetch_add(kept as u64, Ordering::Relaxed);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let since = *last.get_or_insert(now);
+    if now.duration_since(since).as_secs() >= 5 || SPLITS.load(Ordering::Relaxed) == 1 {
+        *last = Some(now);
+        tracing::info!(
+            splits = SPLITS.swap(0, Ordering::Relaxed),
+            kept_mb = KEPT.swap(0, Ordering::Relaxed) as f64 / 1048576.0,
+            "xmem: partial unmaps of multi-page views since the last line (the kept part is unmapped and mapped again; \
+             a title write there in between is lost)"
+        );
+    }
+}
+
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it.
 fn unmap(physical: &mut Physical, base: usize, len: usize) {
@@ -1895,6 +1920,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
             victory_gpu::title_memory_splitting(at, size);
+            note_split(size - (end.min(at + size) - base.max(at)));
         }
         victory_gpu::title_memory_unmapping(at, size);
         // SAFETY: a view we mapped; it becomes a placeholder again.
