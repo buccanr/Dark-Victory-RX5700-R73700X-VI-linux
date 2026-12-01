@@ -626,6 +626,10 @@ pub(crate) const LIVE_NO_ARGS_REFRESH: u32 = 1;
 /// Live word `uavsync`: a barrier on all unordered writes before an
 /// indirect expanded draw (the title's culling pass done before we read).
 pub(crate) const LIVE_UAV_SYNC: u32 = 2;
+/// Live word `bvhprof`: the structure builder's stages are timed
+/// (`crate::bvhprof`, with `VICTORY_BVH_PROFILE=1`). Timing them from the
+/// start hung the card at the first world load (2026-12-01).
+pub(crate) const LIVE_BVH_PROFILE: u32 = 4;
 
 /// Whether the live word of `flag` is in the file (read by [`live_skipped`]).
 pub(crate) fn live_flag(flag: u32) -> bool {
@@ -669,7 +673,8 @@ pub(crate) fn live_skipped(hashes: &[Option<String>; 2], indirect: bool) -> bool
             let mode = if words.contains(&"flat") { 1 } else if words.contains(&"xonly") { 2 } else { 0 };
             LIVE_INDIRECT.store(mode, Ordering::Relaxed);
             let flags = u32::from(words.contains(&"noargsrefresh")) * LIVE_NO_ARGS_REFRESH
-                | u32::from(words.contains(&"uavsync")) * LIVE_UAV_SYNC;
+                | u32::from(words.contains(&"uavsync")) * LIVE_UAV_SYNC
+                | u32::from(words.contains(&"bvhprof")) * LIVE_BVH_PROFILE;
             LIVE_FLAGS.store(flags, Ordering::Relaxed);
             let hashes: Vec<&str> = words.into_iter().filter(|w| w.len() == 16).collect();
             live.hashes = super::parse_skip_hashes(&hashes.join(","));

@@ -90,7 +90,11 @@ fn make() -> Option<Ring> {
 
 /// Before a builder dispatch: the pair it is timed with.
 pub(crate) fn begin(list: &ID3D12GraphicsCommandList) -> Option<u32> {
-    if !on() {
+    // Only once the live word is written (after the load), one frame in 4.
+    if !on()
+        || !crate::pipeline::host::live_flag(crate::pipeline::host::LIVE_BVH_PROFILE)
+        || !crate::frame::current().is_multiple_of(4)
+    {
         return None;
     }
     let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
@@ -144,7 +148,8 @@ pub(crate) fn end(list: &ID3D12GraphicsCommandList, pair: Option<u32>, stage: &s
         }
     }
     if now >= r.since + WINDOW {
-        let frames = (now - r.since) as f64;
+        // Timed one frame in 4 (`begin`).
+        let frames = (now - r.since) as f64 / 4.0;
         r.since = now;
         let mut rows: Vec<_> = std::mem::take(&mut r.sums).into_iter().collect();
         rows.sort_by_key(|row| std::cmp::Reverse((row.1).1));
