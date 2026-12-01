@@ -607,7 +607,10 @@ pub(crate) struct MeshDraw {
 /// without loading again, and without skipping across a load the title
 /// cannot do without those draws (the out-of-memory kills and device losses
 /// at the cinematic -> prison load, 2026-12-01).
-pub(crate) fn live_skipped(hashes: &[Option<String>; 2]) -> bool {
+/// The words `direct` and `indirect` in the file skip all expanded draws of
+/// that kind (the title's group count given on the CPU, or read by the GPU
+/// from the title's indirect record).
+pub(crate) fn live_skipped(hashes: &[Option<String>; 2], indirect: bool) -> bool {
     use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     struct Live {
@@ -615,6 +618,7 @@ pub(crate) fn live_skipped(hashes: &[Option<String>; 2]) -> bool {
         checked: Option<std::time::Instant>,
         modified: Option<std::time::SystemTime>,
         hashes: Vec<String>,
+        kinds: [bool; 2],
     }
     static LIVE: OnceLock<Mutex<Live>> = OnceLock::new();
     static ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -626,7 +630,7 @@ pub(crate) fn live_skipped(hashes: &[Option<String>; 2]) -> bool {
         if path.is_none() {
             ANY.store(false, Ordering::Relaxed);
         }
-        Mutex::new(Live { path, checked: None, modified: None, hashes: Vec::new() })
+        Mutex::new(Live { path, checked: None, modified: None, hashes: Vec::new(), kinds: [false; 2] })
     });
     let mut live = live.lock().unwrap_or_else(|e| e.into_inner());
     let Some(path) = live.path.clone() else { return false };
@@ -637,15 +641,21 @@ pub(crate) fn live_skipped(hashes: &[Option<String>; 2]) -> bool {
         if modified != live.modified {
             live.modified = modified;
             let text = std::fs::read_to_string(&path).unwrap_or_default();
-            live.hashes = super::parse_skip_hashes(&text.replace(['\n', '\r', ' '], ","));
+            let words: Vec<&str> =
+                text.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()).collect();
+            live.kinds = ["direct", "indirect"].map(|k| words.contains(&k));
+            let hashes: Vec<&str> = words.into_iter().filter(|w| w.len() == 16).collect();
+            live.hashes = super::parse_skip_hashes(&hashes.join(","));
             tracing::warn!(
                 skipped = live.hashes.len(),
+                direct = live.kinds[0],
+                indirect = live.kinds[1],
                 first = ?live.hashes.first(),
                 "live mesh skip: the expanded mesh draws of these shaders are skipped from now on (VICTORY_MESH_SKIP_FILE)"
             );
         }
     }
-    hashes.iter().flatten().any(|h| live.hashes.iter().any(|x| x == h))
+    live.kinds[usize::from(indirect)] || hashes.iter().flatten().any(|h| live.hashes.iter().any(|x| x == h))
 }
 
 fn bytecode(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
