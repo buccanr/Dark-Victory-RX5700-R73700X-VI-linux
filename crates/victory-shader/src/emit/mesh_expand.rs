@@ -30,6 +30,10 @@ pub(super) const NO_COUNTS: u32 = u32::MAX;
 /// with a header word the request fills in, and the drawing vertex shader
 /// culls primitives past the primitive count and corners past the vertex
 /// count.
+/// Allocation requests whose counts a translation wrote to its header
+/// (tests read it: does every program send its counts where we see it?).
+pub static COUNTS_WRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub(super) fn honour_counts() -> bool {
     std::env::var_os("VICTORY_MESH_COUNTS").is_some_and(|v| v == "1")
 }

@@ -4896,6 +4896,7 @@ impl<'a> Lower<'a> {
         let base = self.expansion_base.expect("the expansion prologue ran");
         let header = layout.header_at(base);
         super::mesh_expand::write(&mut self.s, self.cur, header, counts);
+        super::mesh_expand::COUNTS_WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
