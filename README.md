@@ -23,35 +23,48 @@ shaders, which RDNA1 does not have. This fork runs each mesh program as a
 compute pass that writes its triangles to a fixed buffer and draws them with an
 ordinary vertex shader (the *mesh expansion*), so that geometry is drawn.
 
-## Status (1 December 2026, evening)
+## Status (2 December 2026)
 
 | | |
 |---|---|
-| Boot, menus, intro, prologue, open world | Runs under Proton Experimental |
+| Boot, menus, intro, prologue, open world | Runs under Proton Experimental; the whole intro plays through to the prison without a crash |
 | Console profile | **Series S** (in a gamescope window); Series X also runs |
-| Frame rate (Series S, prison prologue) | About **10–13 FPS** in cells and corridors (~80–100 ms a frame), **6–8 FPS** in the crowded hall; worst frames 200–370 ms |
+| Frame rate (Series S) | About **9–10 FPS** on average; **10–13 FPS** in cells and corridors, 15–16 in light cinematic scenes, **2–8 FPS** in crowded or heavy scenes (simplest character models shown while detail streams in) |
 | Mesh-shader geometry | **Drawn** through the mesh expansion: ground, buildings, characters |
-| Faces, skin, hands, cars | **Drawn**, eyes animated. Mouths do not move yet |
-| Objects using per-corner attributes (lights, posters, signs, furniture) | **Drawn**, with a flat approximation of per-corner values |
+| Faces | **Partly drawn**: the close, detailed model of some characters loses its face skin (hair, eyes and teeth stay). Almost always after loading a save, sometimes in play. Under investigation, see below |
+| Objects using per-corner attributes (lights, posters, signs, furniture) | **Drawn**: exact values with the DirectMesh driver (default here), a flat approximation with the stock driver |
 | Series S stretched triangles | **Fixed**: the global-illumination probe tracer is skipped |
-| RAM / VRAM | About 18–19 GB RAM; VRAM 6.6–7.1 GB of 7.8 GB |
+| RAM / VRAM | About 18–20 GB RAM; VRAM 6.3–7.6 GB of 7.8 GB |
 | Ray tracing | Off by default; `VICTORY_BVH_BUILDER=1` emulates it (correct lighting, about 4 FPS) |
 | FSR 4, frame generation | The title's FSR 4 runs on Series S; no frame generation |
 
 `main` holds everything tested; experiments live on their own branches until a
 test run passes.
 
+## Faces: what is known (2 December 2026)
+
+Some characters show only hair, eyes and teeth: the face skin is missing.
+Turning off the mesh batching switch (`VICTORY_MESH_BATCH=0`, the default since
+1 December) brought most faces back, but not all of them. Runs on 2 December
+narrowed the rest down:
+
+- **Not the cause**: the driver or barycentrics (same faces with the stock RADV
+  and with DirectMesh), card buffers (`VICTORY_CARD_BUFFERS=0`), the texture
+  budget (2800 MB with no texture refused: still missing).
+- **Detail level**: a guard drawn whole from across a room lost his face as the
+  player walked up to him, and others got theirs back while walking away. The
+  close, detailed model is the one that loses it. Loading a save starts with the
+  camera close to the characters, so faces are nearly always missing then, while
+  a playthrough from the intro mostly keeps them.
+- **The draw path**: dropping the title's compute passes one at a time while the
+  game ran (`VICTORY_LIVE_COMPUTE=1`, below) showed that bodies, clothes and face
+  skin are all drawn from the output of the pre-skinned meshlet cull
+  (`CS_BatchCullPreSkinnedMeshlets`, `9f017d9011377efa`) through indirect mesh
+  draws, while hair, eyes and teeth are drawn another way. Skinning is redone
+  every frame. So the head pieces of the detailed model leave that cull, or the
+  mesh expansion after it, empty or culled. That is the next thing to look at.
+
 ## Fixed on 1 December 2026
-
-### Missing and transparent faces
-
-Since 29 November, heads and faces were transparent or black (eyes and teeth
-floating), the skin of arms and hands often black, and some cars black. Runs of
-older runtime builds against the same game state narrowed it to the mesh
-batching switch, `VICTORY_MESH_BATCH=1` (each expanded mesh draw writes its
-records at its own offset of a shared buffer, with lighter barriers). With
-batching off, faces, eyes, skin, hands and cars draw again on both consoles.
-Batching stays off until its path is fixed.
 
 ### Series S stretched triangles
 
@@ -70,38 +83,28 @@ plain memory loads, and the console's structure builder is off by default
   about 4 FPS. The builder itself costs only 6–8 ms of GPU a frame; the rest is
   the ray passes walking real structures.
 
-Tools from the hunt that stay in the tree (diagnostics builds, off by default):
-`VICTORY_MESH_SKIP_FILE=<file>` is read again every second while the title runs
-(16-digit shader hashes; matching expanded mesh draws and shaders that read memory
-by address are dropped), so draws can be bisected without reloading.
-`VICTORY_BVH_PROFILE=1` times the structure builder per stage (or every dispatch)
-once the live word `bvhprof` (`allprof`) is written to that file.
-
 ### Objects with per-corner attributes
 
 242 pixel shaders read the attribute values of a triangle's other corners
 (`attributeAtVertex`), which needs host barycentrics that RADV on RDNA1 lacks;
 their draws were dropped (ceiling lights, posters, books, boxes, signs, chairs).
-`VICTORY_BARY_FLAT=1` (now a default) gives them the provoking corner's value
-instead. Exact per-corner values need a driver with
-`VK_KHR_fragment_shader_barycentric` on Navi 10 (under test) or a pass that hands
-the three corners' values to the pixel shader.
+`VICTORY_BARY_FLAT=1` gives them the provoking corner's value instead. Since
+2 December the exact values come from the DirectMesh driver (below), which
+exposes `VK_KHR_fragment_shader_barycentric` on Navi 10.
 
-## Rendering work on RDNA1
+## Diagnostic switches
 
-- **Mesh expansion** (after [ITzNomadic/VIctory](https://github.com/ITzNomadic/VIctory)
-  and [DanShag/deVIant](https://github.com/DanShag/deVIant)): each mesh program
-  runs as a compute pass into one fixed expansion buffer
-  (`VICTORY_MESH_EXPANSION_MB`, 64 here), then an ordinary instanced draw.
-- **Barycentrics without host support** (after cyberclanker/victory-rhi 30438d1):
-  detected from D3D12 options; pixel shaders read barycentrics passed by the
-  expansion's vertex shader or a generated geometry shader. Per-corner reads use
-  `VICTORY_BARY_FLAT=1` (above).
-- **Output and scene scale** (Series X only: `VICTORY_OUTPUT=1440p`,
-  `VICTORY_RENDER_SCALE=0.6667`): the Series X 4K pass is skipped.
-- **Screen-tile pass** `24abbd85477b8da6` hangs the RX 5700 past the beach and is
-  skipped (`VICTORY_SKIP_PIPELINES`).
-- VRAM caps keep the card under its budget (see the settings table).
+Off by default, in diagnostics builds:
+
+- `VICTORY_MESH_SKIP_FILE=<file>` is read again every second while the title runs
+  (16-digit shader hashes; matching expanded mesh draws and shaders that read
+  memory by address are dropped), so draws can be bisected without reloading.
+- `VICTORY_LIVE_COMPUTE=1` makes the same file drop the title's compute dispatches
+  by shader hash too (how the face path above was found).
+- `VICTORY_BVH_PROFILE=1` times the structure builder per stage (or every
+  dispatch) once the live word `bvhprof` (`allprof`) is written to that file.
+- `VICTORY_UPSCALER=6` runs Series S with the title's own temporal upscaler
+  instead of FSR 4: no FPS gain, more grain.
 
 ## CPU side
 
@@ -129,7 +132,8 @@ submitting thread's frame into phases). What helped and is on by default:
 | OS | Fedora Linux 44, kernel 7.3 |
 | Runtime | Proton Experimental with the patched wineserver below and vkd3d-proton master (71cae09 or later) |
 | CPU | AMD Ryzen 7 3700X, 16 logical processors |
-| GPU | AMD Radeon RX 5700, 8 GB, RDNA1 (RADV), Resizable BAR on, 150 W power limit |
+| GPU | AMD Radeon RX 5700, 8 GB, RDNA1, Resizable BAR on, 150 W power limit |
+| Driver | Mesa 26.2.8 RADV for the system; the game uses the DirectMesh RADV build below |
 | RAM | 32 GB (up to 24 GB for the game) |
 | Output | 2560×1440 monitor |
 | Console profile | Xbox Series S in a gamescope window (`gamescope -W 2560 -H 1440`, without `-f`; under bare sway it faulted the compositor). Series X also runs |
@@ -150,10 +154,20 @@ submitting thread's frame into phases). What helped and is on by default:
   faces and skin and must stay off.
 - **Passed barycentrics** (`crates/victory-shader/src/emit/barygs.rs`, after
   [cyberclanker/victory-rhi](https://github.com/cyberclanker/victory-rhi) 30438d1):
-  RADV on RDNA1 has no `VK_KHR_fragment_shader_barycentric`. When
+  stock RADV on RDNA1 has no `VK_KHR_fragment_shader_barycentric`. When
   `OPTIONS3.BarycentricsSupported` is false (or `VICTORY_PASSED_BARY=1`), the
   expansion vertex shader or a geometry stage passes them in; `VICTORY_BARY_FLAT=1`
   approximates per-corner reads with the provoking vertex.
+- **DirectMesh RADV for the game only** ([lonewolf0622/Mesh-Shaders-for-Rdna-1-](https://github.com/lonewolf0622/Mesh-Shaders-for-Rdna-1-),
+  a patched Mesa 26.2.1): built apart and loaded only for the game with
+  `VK_DRIVER_FILES=<build>/src/amd/vulkan/radeon_devenv_icd.x86_64.json`; the
+  system driver is untouched. With `RADV_DIRECTMESH=0` it hides its mesh shaders
+  and keeps real barycentrics: the 242 per-corner shaders get exact values
+  (log: `host barycentrics ... supported=true passed=false`), with no FPS change
+  and no hang. Its native mesh shaders (`RADV_DIRECTMESH` unset; `=1` also turns
+  on emulated ray tracing on Navi 10) crash 15–35 s after loading: a host command
+  list fails to close with `E_OUTOFMEMORY`, then the device is removed. So the
+  mesh expansion stays.
 - **Output and scene scale** (`apps/victory/src/output_scale.rs`, Series X only,
   off by default, after DexNom/VIctory and cyberclanker/victory-rhi): on Series X
   the title presents 3840×2160 with a 2560×1440 scene, whatever
@@ -208,8 +222,9 @@ Rendering:
 | Setting | Value | Why |
 |---|---|---|
 | `VICTORY_MESH_EXPANSION_MB` | `64` | VRAM room |
+| `VK_DRIVER_FILES` / `RADV_DIRECTMESH` | DirectMesh ICD / `0` | exact per-corner values |
 | `VICTORY_MESH_BATCH` | `0` | batching breaks faces and skin |
-| `VICTORY_BARY_FLAT` | `1` | draws the 242 per-corner pixel shaders |
+| `VICTORY_BARY_FLAT` | `1` | with the stock driver only: draws the 242 per-corner pixel shaders |
 | `VICTORY_SKIP_PIPELINES` | `24abbd85477b8da6` | avoids the screen-tile GPU hang |
 | `VICTORY_AMBIENT` | `0.8` | indirect light stand-in |
 | `VICTORY_MESH_SKIP_FILE` (Series S) | a file holding `f22a76fcb967ee59` | no stretched triangles |
@@ -251,10 +266,16 @@ less likely to take the desktop down with it. Keep vkd3d breadcrumbs
 
 ### Known limitations on Linux
 
+- Some faces are missing (close, detailed models; nearly always after loading a
+  save), see "Faces" above.
 - Mouths do not move when characters talk (eyes do).
-- Per-corner attribute reads are approximated flat: some surfaces can look blocky.
-- The crowded prison hall drops to 6–8 FPS: the frame is bound by the cost of
-  each draw on the CPU side.
+- Glass and other reflective objects can throw large yellow lens-flare glare in
+  bright scenes (the prologue diner): too-bright highlights feed the bloom. It is
+  there with the stock driver too, only stronger with exact per-corner values.
+- With the stock driver, per-corner attribute reads are approximated flat: some
+  surfaces can look blocky.
+- The crowded prison hall drops to 6–8 FPS and heavy scenes to 2–4 FPS: the frame
+  is bound by the cost of each draw on the CPU side.
 - Textures can be missing or late: the VRAM caps that keep the card under 8 GB
   leave some title textures without room.
 - The screen-tile pass is skipped, which may leave some effect undrawn.
@@ -428,6 +449,8 @@ and authorship remain acknowledged.
   ray-traced passes helped name the culprit.
 - **[cyberclanker/victory-rhi](https://github.com/cyberclanker/victory-rhi)**:
   passed barycentrics and the render-scale patch.
+- **[lonewolf0622/Mesh-Shaders-for-Rdna-1-](https://github.com/lonewolf0622/Mesh-Shaders-for-Rdna-1-)**:
+  the DirectMesh RADV patch that gives Navi 10 its barycentrics.
 - **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**
   and **skornuta** (victory-memory-stack): allocator trimming and indirect merging.
 - **[XCL](https://github.com/ivall/xcl)** was studied for platform behavior; no XCL
