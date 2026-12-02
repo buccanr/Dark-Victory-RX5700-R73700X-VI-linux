@@ -61,6 +61,14 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
+    // The title's own upscaler instead of FSR 4 (`upscaler`; off unless
+    // `VICTORY_UPSCALER=6`): its image goes to a folder of its own too.
+    let up6 = crate::upscaler::asked();
+    if up6 {
+        crate::upscaler::prepare(&mut prepared)?;
+        println!("upscaler       the title's own (type 6, VICTORY_UPSCALER=6), not FSR 4");
+    }
+    let up6_folder = |folder: String| if up6 { format!("{folder}-up6") } else { folder };
     // A smaller output and scene (`output_scale`; off unless asked for): the
     // patched image goes to a folder of its own, beside the stock one.
     let images = match crate::output_scale::Ask::from_env()? {
@@ -76,9 +84,9 @@ pub fn run(
                 unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", format!("{ow}x{oh}")) };
             }
             println!("display        {ow}x{oh} output, scene {sw}x{sh} (scale {:.3}; VICTORY_OUTPUT / VICTORY_RENDER_SCALE)", ask.scale());
-            cfg.cache_subdir(&ask.folder())?
+            cfg.cache_subdir(&up6_folder(ask.folder()))?
         }
-        None => cfg.cache_subdir("images")?,
+        None => cfg.cache_subdir(&up6_folder("images".into()))?,
     };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
